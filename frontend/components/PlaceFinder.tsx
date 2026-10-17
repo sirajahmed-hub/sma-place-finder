@@ -272,7 +272,7 @@ export default function PlaceFinder() {
       </header>
 
       {showBatch ? (
-        <div className="flex min-h-0 flex-1 overflow-y-auto scroll-region px-4 py-6">
+        <div className="min-h-0 flex-1 overflow-y-auto scroll-region px-4 py-6">
           <BatchPanel engine={engine} />
         </div>
       ) : showHero ? (

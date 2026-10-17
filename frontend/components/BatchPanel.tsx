@@ -63,6 +63,20 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
   const fileRef = useRef<HTMLInputElement>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  // After a reload the form starts empty while the server is still running a
+  // batch with its own settings. Show those, so the screen does not claim
+  // "all" is being searched when it is not.
+  const adopted = useRef<string | null>(null);
+  useEffect(() => {
+    if (!job || csvText || adopted.current === job.id) return;
+    adopted.current = job.id;
+    setAttribute(job.attribute);
+    setOutputPath(job.outputPath);
+    if (job.extraSources.length > 0) setSources(job.extraSources.join(',\n'));
+  }, [job, csvText]);
+  /** A batch is on screen that was started from a sheet this page no longer holds. */
+  const adoptedSheet = Boolean(job && !csvName);
+
   // Reattach to a job that is still running server-side after a page reload.
   useEffect(() => {
     const controller = new AbortController();
@@ -259,7 +273,7 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
     && !starting;
 
   return (
-    <div className="mx-auto w-full min-w-0 max-w-5xl">
+    <div className="mx-auto flex w-full min-w-0 max-w-5xl flex-col">
       <div className="text-center">
         <h1 className="text-balance text-[26px] font-semibold tracking-tight text-mist-50 sm:text-[32px]">
           Search a whole list of cities
@@ -270,7 +284,7 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
       </div>
 
       {/* Setup reads left-to-right: the sheet, then what to do with it. */}
-      <div className="mt-5 grid gap-4 lg:grid-cols-2">
+      <div className="order-2 mt-5 grid gap-4 lg:grid-cols-2 lg:items-start">
       {/* ---- Step 1: CSV -------------------------------------------------- */}
       <section className="min-w-0 rounded-2xl border border-slate-200 border-t-4 border-t-teal-600 bg-white p-4 shadow-sm">
         <SectionTitle step="1" title="Your list of cities" tone="bg-teal-100 text-teal-800" />
@@ -317,13 +331,13 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
           }`}
         >
           <span aria-hidden className="text-xl opacity-70">
-            {csvName ? '✓' : '⬆'}
+            {csvName || adoptedSheet ? '✓' : '⬆'}
           </span>
           <span className="text-[18px] font-semibold text-mist-100">
-            {csvName ?? 'Choose a CSV file, or drop it here'}
+            {csvName ?? (adoptedSheet && job ? `${job.rows.length} cities from your sheet` : 'Choose a CSV file, or drop it here')}
           </span>
           <span className="text-[17px] text-mist-500">
-            {csvName ? 'Tap to replace' : '.csv files only'}
+            {csvName ? 'Tap to replace' : adoptedSheet ? 'Shown from the batch in progress' : '.csv files only'}
           </span>
         </button>
 
@@ -516,9 +530,9 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
       </section>
       </div>
 
-      {/* ---- Step 3: progress — full width, it is the long-lived view ----- */}
+      {/* ---- Step 3: progress. Shown first (order-1) once a batch exists, since it is what you watch. */}
       {job && progress && (
-        <section className="mt-4 flex min-h-0 flex-col rounded-2xl border border-slate-200 border-t-4 border-t-teal-600 bg-white p-4 shadow-sm">
+        <section className="order-1 mt-5 flex min-h-0 flex-col rounded-2xl border border-slate-200 border-t-4 border-t-teal-600 bg-white p-4 shadow-sm">
           <SectionTitle step="3" title="Progress" tone="bg-teal-100 text-teal-800" />
 
           {networkStatus === 'offline' && (

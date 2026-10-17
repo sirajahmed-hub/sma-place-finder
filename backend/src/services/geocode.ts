@@ -37,6 +37,14 @@ function toAreaId(osmType: string | undefined, osmId: number | undefined): numbe
   return undefined;
 }
 
+/**
+ * A boundary wider than this, in degrees of latitude or longitude, is not a
+ * city. Chongqing municipality, the widest searched so far, is about 4.9.
+ */
+const MAX_CITY_SPAN_DEG = 6;
+/** Half the side of the box kept round the centre of such a boundary (~80 km). */
+const CLIPPED_HALF_SPAN_DEG = 0.75;
+
 function toGeoArea(result: NominatimResult, city: string, country: string): GeoArea {
   const [south, north, west, east] = result.boundingbox.map(Number) as [number, number, number, number];
 
@@ -48,17 +56,34 @@ function toGeoArea(result: NominatimResult, city: string, country: string): GeoA
     ? (result.osm_type as OsmType)
     : undefined;
 
+  // Tokyo Metropolis reaches the Ogasawara islands, so its box spans 16 degrees
+  // of ocean and every query on it times out. Search round the centre instead;
+  // Overpass still keeps to the boundary inside that box.
+  const lat = Number(result.lat);
+  const lon = Number(result.lon);
+  const clipped = (north - south > MAX_CITY_SPAN_DEG || east - west > MAX_CITY_SPAN_DEG)
+    && Number.isFinite(lat) && Number.isFinite(lon);
+  const bbox: [number, number, number, number] = clipped
+    ? [
+      Math.max(south, lat - CLIPPED_HALF_SPAN_DEG),
+      Math.max(west, lon - CLIPPED_HALF_SPAN_DEG),
+      Math.min(north, lat + CLIPPED_HALF_SPAN_DEG),
+      Math.min(east, lon + CLIPPED_HALF_SPAN_DEG),
+    ]
+    : [south, west, north, east];
+
   return {
     displayName: cleanText(result.display_name, 300),
     city: cleanText(result.address?.city ?? result.address?.town ?? result.address?.state ?? city, 120) || city,
     country: cleanText(result.address?.country ?? country, 120) || country,
     countryCode: result.address?.country_code?.toUpperCase(),
-    lat: Number(result.lat),
-    lon: Number(result.lon),
-    bbox: [south, west, north, east],
+    lat,
+    lon,
+    bbox,
     osmType,
     osmId: result.osm_id,
     areaId: toAreaId(result.osm_type, result.osm_id),
+    ...(clipped ? { clipped: true } : {}),
   };
 }
 
@@ -97,6 +122,9 @@ export async function geocodeCity(city: string, country: string): Promise<GeoAre
       (errors.length ? ` (${errors.join('; ')})` : ''),
   );
 }
+
+/** Test seam. */
+export const __testing = { toGeoArea };
 
 function rank(result: NominatimResult): number {
   let score = 0;

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';import { findTourismSource, tourismSour
 import { findCountryReference, type CountryReference } from '../data/countryReferences.js';
 import { config } from '../config.js';
 import { isMostlyNonLatin } from '../lib/sanitize.js';
+import { interleaveByKind } from '../lib/kinds.js';
 import { resolveKeyword } from '../lib/taxonomy.js';
 import { buildTravelLinks } from '../lib/travelLinks.js';
 import { cacheKeyFor, getStore } from './cache.js';
@@ -9,7 +10,7 @@ import { discoverViaNominatim, discoverViaWikidata } from './discovery.js';
 import { geocodeCity } from './geocode.js';
 import { runGoogleSearch } from './googleSearch.js';
 import { fetchImagesForPlaces, selectIllustrated, isCommonsUnreachable, isCommonsViaGateway } from './images.js';
-import { enrichPlaces } from './llm.js';
+import { enrichPlaces, type EnrichedPlace } from './llm.js';
 import { dedupePlaces, informationScore, searchOverpass } from './overpass.js';
 import { setStage, type SearchProgress } from './progress.js';
 import { semanticDedupe } from './semanticDedupe.js';
@@ -66,6 +67,9 @@ export interface RunSearchOptions {
  * the requested count, without imaging the whole candidate list.
  */
 const IMAGE_LOOKUP_OVERSAMPLE = 2;
+
+/** Passes over the candidate pool before a search settles for fewer than its limit. */
+const MAX_SEARCH_ROUNDS = 3;
 
 /** Services every OSM search queries, whatever it finds. */
 const DISCOVERY_SOURCES: SourceLink[] = [
@@ -283,13 +287,32 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
   // catch landmarks that are notable but thinly mapped in OSM.
   options.signal?.throwIfAborted();
   setStage(options.progress, 'discovering');
-  const [overpassResult, wikidataPlaces, nominatimPlaces] = await Promise.all([
-    searchOverpass(resolved, area, limit),
+  const [overpassOutcome, wikidataPlaces, nominatimPlaces] = await Promise.all([
+    searchOverpass(resolved, area, limit).then(
+      (result) => ({ ok: true as const, result }),
+      (error: unknown) => ({ ok: false as const, error }),
+    ),
     discoverViaWikidata(resolved, area, limit).catch(() => [] as RawPlace[]),
     discoverViaNominatim(keyword, area, limit).catch(() => [] as RawPlace[]),
   ]);
 
-  const { places: overpassPlaces, rawCount } = overpassResult;
+  // OpenStreetMap not answering is not the same as the city having nothing.
+  // With places from Wikidata or Nominatim the search carries on and says so;
+  // with none it fails, so a batch marks the city failed (and retryable)
+  // instead of "done, 0 places".
+  if (!overpassOutcome.ok) {
+    options.signal?.throwIfAborted();
+    if (wikidataPlaces.length + nominatimPlaces.length === 0) throw overpassOutcome.error;
+    const reason = overpassOutcome.error instanceof Error ? overpassOutcome.error.message : String(overpassOutcome.error);
+    warnings.push(`OpenStreetMap did not answer, so these places come from Wikidata and Nominatim only. (${reason})`);
+  }
+  if (area.clipped) {
+    warnings.push(`${area.city}'s boundary is far larger than the city, so the search covered about 80 km round its centre.`);
+  }
+
+  const { places: overpassPlaces, rawCount } = overpassOutcome.ok
+    ? overpassOutcome.result
+    : { places: [] as RawPlace[], rawCount: 0 };
 
   // dedupePlaces merges by name + 250 m proximity, so a place present in both
   // OSM and Wikidata collapses into one richer record. Rank by informationScore
@@ -315,103 +338,160 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
     warnings.push(`No named "${keyword}" entries exist in OpenStreetMap for ${area.city}.`);
   }
 
-  // Send more candidates than requested so the filter has something to reject.
-  const candidates = rawPlaces.slice(0, Math.min(rawPlaces.length, Math.ceil(limit * 1.8)));
-
-  // Give non-Latin names an English form before anything downstream uses them:
-  // the LLM filter, the image queries and the PDF all read `place.name`.
-  options.signal?.throwIfAborted();
-  setStage(options.progress, 'naming', { total: candidates.length });
-  const naming = await applyEnglishNames(candidates).catch(() => ({ translated: 0, note: undefined }));
-  if (naming.note) warnings.push(naming.note);
-
-  // Translation can make two differently-spelled originals collide on one
-  // English name, so collapse again now that the final names are known.
-  const exact = naming.translated > 0 ? dedupePlaces(candidates) : candidates;
-
-  // Then the semantic pass, which catches what string equality cannot:
-  // transposed characters, translated-vs-transliterated pairs, added articles.
-  const semantic = await semanticDedupe(exact).catch(() => ({ places: exact, merged: 0, note: undefined }));
-  if (semantic.note) warnings.push(semantic.note);
-  // Checked again under the English names, which can match an earlier
-  // export that the original-script names did not.
-  const named = exclude ? semantic.places.filter((place) => !exclude(place)) : semantic.places;
-  alreadyExported += semantic.places.length - named.length;
-  if (alreadyExported > 0) {
-    warnings.push(`${alreadyExported} place(s) were already exported earlier and were skipped.`);
-  }
-
-  options.signal?.throwIfAborted();
-  setStage(options.progress, 'filtering', {
-    total: named.length,
-    message: `Checking ${named.length} places are relevant`,
-  });
-  const enrichment = await enrichPlaces(named, {
-    keyword,
-    city: area.city,
-    country: area.country,
-    useLlm,
-    onBatch: (done, total) => {
-      setStage(options.progress, 'filtering', {
-        done: Math.min(done, total),
-        total,
-        message: `Checking ${Math.min(done, total)} of ${total} places are relevant`,
-      });
-    },
-  });
-  warnings.push(...enrichment.warnings);
-
-  const enrichedById = new Map(enrichment.places.map((entry) => [entry.placeId, entry]));
+  // The requested kinds take turns, so "museums, parks, hotels" is not twelve
+  // hotels because hotels carry the most tags (lib/kinds.ts).
+  const kindIds = resolved.categories.map((category) => category.id);
+  const pool = interleaveByKind(rawPlaces, kindIds);
   // A place without an HD photo is not worth exporting, so it is left out --
   // unless the operator turned photos off, when there is nothing to require.
   const requireImages = includeImages && config.requireImages;
-  const kept = named
-    .filter((place) => enrichedById.get(place.id)?.keep !== false)
-    .sort((a, b) => (enrichedById.get(b.id)?.qualityScore ?? 0) - (enrichedById.get(a.id)?.qualityScore ?? 0))
-    // When a photo is mandatory some of these will be dropped, so look up
-    // more than the limit and keep the first that have one.
-    .slice(0, requireImages ? limit * IMAGE_LOOKUP_OVERSAMPLE : limit);
 
-  let imagesByPlace = new Map<string, PlaceImage[]>();
-  if (includeImages && kept.length > 0) {
-    options.signal?.throwIfAborted();
-    setStage(options.progress, 'imagery', {
-      total: kept.length,
-      message: `Finding photographs for ${kept.length} places`,
-    });
-    try {
-      imagesByPlace = await fetchImagesForPlaces(kept, {
-        city: area.city,
-        country: area.country,
-        countryCode: area.countryCode,
-        perPlace: config.imagesPerPlace,
-      });
-    } catch (error) {
-      warnings.push(`Image lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+  // Work through the pool in rounds until the limit is met. One pass used to
+  // take 1.8x the limit and stop, so once the relevance check and the photo
+  // rule had dropped some, a city asked for 17 places came back with 9.
+  const reported: RawPlace[] = [];
+  const reportedIds = new Set<string>();
+  const reportedNames = new Set<string>();
+  const enrichedById = new Map<string, EnrichedPlace>();
+  const imagesByPlace = new Map<string, PlaceImage[]>();
+  const roundWarnings = new Set<string>();
+  /** Relevant places from an earlier round whose photos were not looked up yet. */
+  let carried: RawPlace[] = [];
+  let llmUsed = false;
+  let withoutImages = 0;
+  let offset = 0;
+  let rounds = 0;
+
+  while (reported.length < limit && rounds < MAX_SEARCH_ROUNDS && (offset < pool.length || carried.length > 0)) {
+    rounds += 1;
+    const missing = limit - reported.length;
+
+    // Send more candidates than needed so the filter has something to reject.
+    const take = Math.max(0, Math.ceil(missing * (rounds === 1 ? 1.8 : 2.5)) - carried.length);
+    const candidates = pool.slice(offset, offset + take);
+    offset += candidates.length;
+
+    let named: RawPlace[] = [];
+    if (candidates.length > 0) {
+      // Give non-Latin names an English form before anything downstream uses them:
+      // the LLM filter, the image queries and the PDF all read `place.name`.
+      options.signal?.throwIfAborted();
+      setStage(options.progress, 'naming', { total: candidates.length });
+      const naming = await applyEnglishNames(candidates).catch(() => ({ translated: 0, note: undefined }));
+      if (naming.note) roundWarnings.add(naming.note);
+
+      // Translation can make two differently-spelled originals collide on one
+      // English name, so collapse again now that the final names are known.
+      const exact = naming.translated > 0 ? dedupePlaces(candidates) : candidates;
+
+      // Then the semantic pass, which catches what string equality cannot:
+      // transposed characters, translated-vs-transliterated pairs, added articles.
+      const semantic = await semanticDedupe(exact).catch(() => ({ places: exact, merged: 0, note: undefined }));
+      if (semantic.note) roundWarnings.add(semantic.note);
+      // Checked again under the English names, which can match an earlier
+      // export that the original-script names did not -- or a place an earlier
+      // round already took.
+      const fresh = semantic.places.filter((place) => !reportedNames.has(place.name.trim().toLowerCase()));
+      named = exclude ? fresh.filter((place) => !exclude(place)) : fresh;
+      alreadyExported += fresh.length - named.length;
     }
 
-    if (isCommonsUnreachable()) {
-      warnings.push(
-        'Wikimedia Commons could not be reached, directly or through the Wikimedia API '
-          + 'gateway, so its photos were skipped (Wikipedia and Openverse still worked).',
-      );
-    } else if (isCommonsViaGateway()) {
-      warnings.push(
-        'commons.wikimedia.org is blocked on this network, so Commons photos were fetched '
-          + 'through the Wikimedia API gateway instead. Results are complete but slower.',
-      );
+    let relevant: RawPlace[] = [];
+    if (named.length > 0) {
+      options.signal?.throwIfAborted();
+      setStage(options.progress, 'filtering', {
+        total: named.length,
+        message: `Checking ${named.length} places are relevant`,
+      });
+      const enrichment = await enrichPlaces(named, {
+        keyword,
+        city: area.city,
+        country: area.country,
+        useLlm,
+        onBatch: (done, total) => {
+          setStage(options.progress, 'filtering', {
+            done: Math.min(done, total),
+            total,
+            message: `Checking ${Math.min(done, total)} of ${total} places are relevant`,
+          });
+        },
+      });
+      llmUsed ||= enrichment.llmUsed;
+      for (const warning of enrichment.warnings) roundWarnings.add(warning);
+      for (const entry of enrichment.places) enrichedById.set(entry.placeId, entry);
+      relevant = named.filter((place) => enrichedById.get(place.id)?.keep !== false);
+    }
+
+    // Best first within each kind, the kinds still taking turns.
+    const quality = (place: RawPlace) => enrichedById.get(place.id)?.qualityScore ?? 0;
+    const ranked = interleaveByKind(
+      [...carried, ...relevant].sort((a, b) => quality(b) - quality(a)),
+      kindIds,
+    );
+    // When a photo is mandatory some of these will be dropped, so look up
+    // more than are missing and keep the first that have one.
+    const lookUp = requireImages ? missing * IMAGE_LOOKUP_OVERSAMPLE : missing;
+    const kept = ranked.slice(0, lookUp);
+    carried = ranked.slice(lookUp);
+
+    if (includeImages && kept.length > 0) {
+      options.signal?.throwIfAborted();
+      setStage(options.progress, 'imagery', {
+        total: kept.length,
+        message: `Finding photographs for ${kept.length} places`,
+      });
+      try {
+        const found = await fetchImagesForPlaces(kept, {
+          city: area.city,
+          country: area.country,
+          countryCode: area.countryCode,
+          perPlace: config.imagesPerPlace,
+        });
+        for (const [id, images] of found) imagesByPlace.set(id, images);
+      } catch (error) {
+        roundWarnings.add(`Image lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    let chosen = kept.slice(0, missing);
+    if (requireImages) {
+      const { kept: illustrated, withoutImages: dropped } = selectIllustrated(kept, imagesByPlace, missing);
+      chosen = illustrated;
+      withoutImages += dropped;
+    }
+    for (const place of chosen) {
+      if (reportedIds.has(place.id)) continue;
+      reported.push(place);
+      reportedIds.add(place.id);
+      reportedNames.add(place.name.trim().toLowerCase());
     }
   }
 
-  let reported = kept;
-  if (requireImages) {
-    const { kept: illustrated, withoutImages } = selectIllustrated(kept, imagesByPlace, limit);
-    reported = illustrated;
-    if (withoutImages > 0) {
-      warnings.push(
-        `${withoutImages} place(s) had no HD photo (${config.minImageWidth}px or larger) and were left out.`,
-      );
-    }
+  warnings.push(...roundWarnings);
+  if (alreadyExported > 0) {
+    warnings.push(`${alreadyExported} place(s) were already exported earlier and were skipped.`);
+  }
+  if (includeImages && isCommonsUnreachable()) {
+    warnings.push(
+      'Wikimedia Commons could not be reached, directly or through the Wikimedia API '
+        + 'gateway, so its photos were skipped (Wikipedia and Openverse still worked).',
+    );
+  } else if (includeImages && isCommonsViaGateway()) {
+    warnings.push(
+      'commons.wikimedia.org is blocked on this network, so Commons photos were fetched '
+        + 'through the Wikimedia API gateway instead. Results are complete but slower.',
+    );
+  }
+  if (withoutImages > 0) {
+    warnings.push(
+      `${withoutImages} place(s) had no HD photo (${config.minImageWidth}px or larger) and were left out.`,
+    );
+  }
+  if (reported.length < limit && rawPlaces.length > 0) {
+    warnings.push(
+      `Found ${reported.length} of the ${limit} asked for: ${area.city} had no more ${resolved.label.toLowerCase()} `
+        + `that passed the relevance check and had an HD photo (${rawPlaces.length} candidates checked over ${rounds} round(s)).`,
+    );
   }
 
   const places: Place[] = reported.map((place) => {
@@ -460,8 +540,8 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
       afterDedupe: rawPlaces.length,
       afterFilter: places.length,
       withImages: places.filter((place) => place.images.length > 0).length,
-      llmUsed: enrichment.llmUsed,
-      llmModel: enrichment.llmUsed ? config.llm.model : undefined,
+      llmUsed,
+      llmModel: llmUsed ? config.llm.model : undefined,
       elapsedMs: Date.now() - startedAt,
       warnings,
       ...(exclude ? { alreadyExported } : {}),

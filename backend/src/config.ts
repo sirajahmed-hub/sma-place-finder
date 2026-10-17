@@ -187,10 +187,12 @@ export const config = {
   userAgent: resolveUserAgent(),
 
   nominatimUrl: str(process.env.NOMINATIM_URL, 'https://nominatim.openstreetmap.org').replace(/\/+$/, ''),
+  // Worldwide mirrors only. overpass.osm.ch was here, but it holds only
+  // Switzerland and answers "nothing" for everywhere else.
   overpassEndpoints: list(process.env.OVERPASS_ENDPOINTS, [
     'https://overpass-api.de/api/interpreter',
     'https://overpass.kumi.systems/api/interpreter',
-    'https://overpass.osm.ch/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
   ]),
   overpassTimeoutMs: num(process.env.OVERPASS_TIMEOUT_MS, 90_000),
   /**

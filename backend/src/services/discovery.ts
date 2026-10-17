@@ -39,6 +39,7 @@ interface SparqlBinding {
   itemLabel?: { value?: string };
   itemDescription?: { value?: string };
   coord?: { value?: string };
+  class?: { value?: string };
   typeLabel?: { value?: string };
   website?: { value?: string };
   commons?: { value?: string };
@@ -68,15 +69,28 @@ export async function discoverViaWikidata(
 ): Promise<RawPlace[]> {
   if (!config.discovery.wikidata) return [];
 
+  // Every requested kind, not just the first: a search for "tourist places,
+  // museums, hospitals" used to ask Wikidata for tourist places alone. Each
+  // class remembers the first kind that asked for it, so results are labelled.
+  // A class listed under several kinds (museum is also a tourist attraction)
+  // goes to the most specific one: the kind with the shortest class list.
   const categoryId = resolved.categories[0]?.id;
-  const classes = categoryId ? WIKIDATA_CLASSES[categoryId] : undefined;
-  if (!classes || classes.length === 0) return [];
+  const kindOfClass = new Map<string, string>();
+  const width = (id: string) => WIKIDATA_CLASSES[id]?.length ?? Infinity;
+  for (const category of resolved.categories) {
+    for (const qid of WIKIDATA_CLASSES[category.id] ?? []) {
+      const current = kindOfClass.get(qid);
+      if (!current || width(category.id) < width(current)) kindOfClass.set(qid, category.id);
+    }
+  }
+  const classes = [...kindOfClass.keys()];
+  if (classes.length === 0) return [];
 
   const [south, west, north, east] = area.bbox;
   const values = classes.map((qid) => `wd:${qid}`).join(' ');
 
   const query = `
-SELECT ?item ?itemLabel ?itemDescription ?coord ?typeLabel ?website ?commons WHERE {
+SELECT ?item ?itemLabel ?itemDescription ?coord ?class ?typeLabel ?website ?commons WHERE {
   SERVICE wikibase:box {
     ?item wdt:P625 ?coord .
     bd:serviceParam wikibase:cornerSouthWest "Point(${west} ${south})"^^geo:wktLiteral .
@@ -126,7 +140,7 @@ LIMIT ${Math.min(limit * 3, 120)}`.trim();
         lat: coords.lat,
         lon: coords.lon,
         tags,
-        category: categoryId ?? 'custom',
+        category: kindOfClass.get(binding.class?.value?.split('/').pop() ?? '') ?? categoryId ?? 'custom',
         categoryLabel: cleanText(binding.typeLabel?.value, 80) || resolved.label,
         source: 'wikidata',
       });

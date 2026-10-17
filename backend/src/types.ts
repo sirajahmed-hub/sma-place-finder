@@ -14,6 +14,11 @@ export interface GeoArea {
   osmId?: number;
   /** Overpass area id (3600000000 + relation id, or 2400000000 + way id). */
   areaId?: number;
+  /**
+   * The boundary was far larger than a city (Tokyo's runs 1,000 km out to the
+   * Ogasawara islands), so `bbox` was cut down to the area round the centre.
+   */
+  clipped?: boolean;
 }
 
 export type ImageSource =

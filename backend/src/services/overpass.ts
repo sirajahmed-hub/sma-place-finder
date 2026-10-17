@@ -1,3 +1,4 @@
+import { kindOf } from '../lib/kinds.js';
 import { config } from '../config.js';
 import { isCancellation } from '../lib/cancel.js';
 import { fetchWithPolicy } from '../lib/http.js';
@@ -105,9 +106,27 @@ export function buildOverpassQuery(
     .map((selector) => `  nwr${selector}["name"]${scope};`)
     .join('\n');
 
+  // A clipped area keeps its boundary and adds the box, so Overpass only
+  // looks at the part of the boundary round the centre.
+  const box = `[bbox:${area.bbox[0]},${area.bbox[1]},${area.bbox[2]},${area.bbox[3]}]`;
   const header = useArea
-    ? `[out:json][timeout:${timeoutSeconds}];\narea(id:${area.areaId})->.searchArea;`
+    ? `[out:json][timeout:${timeoutSeconds}]${area.clipped ? box : ''};\narea(id:${area.areaId})->.searchArea;`
     : `[out:json][timeout:${timeoutSeconds}][bbox:${area.bbox[0]},${area.bbox[1]},${area.bbox[2]},${area.bbox[3]}];`;
+
+  // Several kinds: one output per kind, each with its own cap. A single
+  // capped output is filled in id order, so one kind (hotels, in a Japan
+  // batch) could take the whole pool before the others were reached.
+  const kinds = resolved.generic ? [] : resolved.categories;
+  if (kinds.length > 1) {
+    const perKind = Math.max(25, Math.ceil(limit / kinds.length));
+    const blocks = kinds.map((category, index) => {
+      const lines = mergeSelectors(category.selectors)
+        .map((selector) => `  nwr${selector}["name"]${scope};`)
+        .join('\n');
+      return `(\n${lines}\n)->.k${index};\n.k${index} out center tags ${perKind};`;
+    });
+    return `${header}\n${blocks.join('\n')}`;
+  }
 
   return `${header}\n(\n${statements}\n);\nout center tags ${limit};`;
 }
@@ -219,6 +238,19 @@ async function runQuery(query: string): Promise<OverpassResponse> {
       fn();
     };
 
+    // Every mirror has answered or failed. "Nothing here" is believed only
+    // when no mirror failed: a regional mirror (overpass.osm.ch holds only
+    // Switzerland) answers "nothing" at once for anywhere else, and while the
+    // main one was timing out that turned whole batches into 0 places.
+    const settle = (): void => {
+      if (emptyAnswer && errors.length === 0) finish(() => resolve(emptyAnswer!));
+      else {
+        finish(() => reject(new OverpassError(
+          `No OpenStreetMap server answered. ${errors.join(' | ')}`,
+        )));
+      }
+    };
+
     const launch = (): void => {
       const index = next;
       next += 1;
@@ -233,7 +265,7 @@ async function runQuery(query: string): Promise<OverpassResponse> {
             // Hold it, keep asking: another mirror may actually have the data.
             emptyAnswer ??= payload;
             if (next < endpoints.length) launch();
-            else if (running === 0) finish(() => resolve(emptyAnswer!));
+            else if (running === 0) settle();
             return;
           }
 
@@ -258,10 +290,7 @@ async function runQuery(query: string): Promise<OverpassResponse> {
           if (preferredEndpoint === endpoints[index]) preferredEndpoint = undefined;
 
           if (next < endpoints.length) launch();
-          else if (running === 0) {
-            if (emptyAnswer) finish(() => resolve(emptyAnswer!));
-            else finish(() => reject(new OverpassError(`All Overpass endpoints failed. ${errors.join(' | ')}`)));
-          }
+          else if (running === 0) settle();
         },
       );
 
@@ -446,7 +475,12 @@ export async function searchOverpass(
   const elements = payload.elements ?? [];
 
   const places: RawPlace[] = [];
+  // With one output per kind, a place of two kinds arrives twice.
+  const seen = new Set<string>();
   for (const element of elements) {
+    const key = `${element.type}/${element.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     const tags = element.tags ?? {};
     const coords = coordsOf(element);
     if (!coords) continue;
@@ -471,7 +505,9 @@ export async function searchOverpass(
       lat: coords.lat,
       lon: coords.lon,
       tags: enrichedTags,
-      category: resolved.categories[0]?.id ?? 'custom',
+      // The kind this place actually is, so a search for several kinds can
+      // give each its share (lib/kinds.ts).
+      category: kindOf(tags, resolved.categories) ?? resolved.categories[0]?.id ?? 'custom',
       categoryLabel,
       source: 'overpass',
     });

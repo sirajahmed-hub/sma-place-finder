@@ -1,5 +1,4 @@
 import { mkdir, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
 import archiver from 'archiver';
@@ -8,6 +7,7 @@ import { mapLimit } from '../lib/concurrency.js';
 import { fetchBuffer } from '../lib/http.js';
 import { fetchPublicImage } from '../lib/publicUrl.js';
 import { createNameDeduper, sanitizePathSegment } from '../lib/sanitize.js';
+import { loadSharp } from '../lib/sharp.js';
 import { fetchContentForPlaces } from './content.js';
 import { excerptsForPlace, type ExtraSourceDoc } from './extraSources.js';
 import { isAllowedImageUrl, notifyUnsplashDownload } from './images.js';
@@ -15,42 +15,6 @@ import { renderPlacePdf, renderSummaryPdf, type PdfImageAsset } from './pdf.js';
 import { setStage, type SearchProgress } from './progress.js';
 import { generateWriteupFor } from './writeup.js';
 import type { Place, PlaceContent, PlaceWriteup, SearchResult } from '../types.js';
-
-/**
- * sharp is a native module. If the install failed (common on locked-down
- * Windows/Alpine boxes) we degrade to passing JPEG bytes through untouched
- * rather than crashing the download endpoint.
- */
-type SharpModule = typeof import('sharp');
-let sharpModule: SharpModule | null | undefined;
-
-async function loadSharp(): Promise<SharpModule | null> {
-  if (sharpModule !== undefined) return sharpModule;
-
-  try {
-    sharpModule = (await import('sharp')).default as unknown as SharpModule;
-    return sharpModule;
-  } catch {
-    // Fall through to the packaged lookup below.
-  }
-
-  // Inside the exe the bundle has no node_modules of its own: sharp is a
-  // native module, so it ships as a real folder beside the executable and has
-  // to be required from there by absolute path.
-  if (isPackaged) {
-    try {
-      const beside = path.join(path.dirname(process.execPath), 'node_modules', 'sharp');
-      const requireBeside = createRequire(path.join(path.dirname(process.execPath), 'index.cjs'));
-      sharpModule = requireBeside(beside) as SharpModule;
-      return sharpModule;
-    } catch {
-      // Genuinely unavailable — callers degrade to JPEG passthrough.
-    }
-  }
-
-  sharpModule = null;
-  return sharpModule;
-}
 
 interface ConvertedImage {
   buffer: Buffer;

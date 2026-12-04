@@ -3,6 +3,7 @@ import { fetchJson, qs } from '../lib/http.js';
 import { cleanText } from '../lib/sanitize.js';
 import { escapeOverpassRegex, type ResolvedKeyword } from '../lib/taxonomy.js';
 import type { GeoArea, RawPlace } from '../types.js';
+import { noteNominatimError, nominatimRefusing } from './geocode.js';
 
 /**
  * Extra place-discovery sources layered on top of Overpass.
@@ -20,6 +21,7 @@ const WIKIDATA_CLASSES: Record<string, string[]> = {
   tourism: ['Q570116', 'Q33506', 'Q839954', 'Q2065736'], // tourist attraction, museum, archaeological site, cultural property
   historic: ['Q839954', 'Q2065736', 'Q570116', 'Q4989906'], // archaeological site, cultural property, attraction, monument
   museum: ['Q33506', 'Q207694'], // museum, art museum
+  gallery: ['Q1007870'], // art gallery
   worship: ['Q1370598', 'Q32815', 'Q16970', 'Q842402'], // place of worship, mosque, church, temple
   university: ['Q3918', 'Q875538'], // university, public university
   college: ['Q189004', 'Q3918'], // college, university
@@ -66,6 +68,8 @@ export async function discoverViaWikidata(
   resolved: ResolvedKeyword,
   area: GeoArea,
   limit: number,
+  /** Aborting it drops the query; the search then goes on without Wikidata. */
+  stop?: AbortSignal,
 ): Promise<RawPlace[]> {
   if (!config.discovery.wikidata) return [];
 
@@ -109,8 +113,12 @@ LIMIT ${Math.min(limit * 3, 120)}`.trim();
     const url = `${SPARQL_ENDPOINT}?${qs({ query, format: 'json' })}`;
     const payload = await fetchJson<{ results?: { bindings?: SparqlBinding[] } }>(url, {
       timeoutMs: 45_000,
-      retries: 1,
+      // No retry: a query that ran out of time runs out again. An "all
+      // places" query for Karachi took 40 s when it finished at all, and the
+      // retry made the search wait 90 s for nothing.
+      retries: 0,
       headers: { Accept: 'application/sparql-results+json' },
+      signal: stop,
     });
 
     const places: RawPlace[] = [];
@@ -166,66 +174,169 @@ interface NominatimPlace {
   address?: Record<string, string>;
 }
 
+/** One Nominatim search inside the city's box, as places. */
 /**
- * Nominatim free-text search restricted to the city's bounding box. Catches
- * places whose OSM tagging doesn't match our selectors but whose *name* does.
+ * Nominatim's answers in this process, by request URL. A search sends up to
+ * thirteen requests at one a second; searching the same city again (or again
+ * with a comma, or for one more kind) used to send them all again, and a
+ * morning of Karachi searches ended with Nominatim refusing this network.
  */
-export async function discoverViaNominatim(
-  keyword: string,
+const nominatimAnswers = new Map<string, NominatimPlace[]>();
+const NOMINATIM_ANSWERS_KEPT = 500;
+
+async function nominatimSearch(
+  q: string,
   area: GeoArea,
   limit: number,
+  kind?: { category: string; requireName: boolean },
 ): Promise<RawPlace[]> {
-  if (!config.discovery.nominatim) return [];
-
-  const safe = escapeOverpassRegex(keyword);
-  if (!safe) return [];
-
   const [south, west, north, east] = area.bbox;
   const url = `${config.nominatimUrl}/search?${qs({
-    q: `${safe} ${area.city}`,
+    q,
     format: 'jsonv2',
-    limit: Math.min(limit, 40),
+    limit,
     bounded: 1,
     viewbox: `${west},${north},${east},${south}`,
     extratags: 1,
     addressdetails: 1,
   })}`;
 
-  try {
-    const results = await fetchJson<NominatimPlace[]>(url, { timeoutMs: 25_000, retries: 1 });
-    const places: RawPlace[] = [];
+  let results = nominatimAnswers.get(url);
+  if (!results) {
+    if (nominatimRefusing()) return [];
+    try {
+      results = await fetchJson<NominatimPlace[]>(url, { timeoutMs: 25_000, retries: 1 });
+    } catch (error) {
+      noteNominatimError(error);
+      throw error;
+    }
+    nominatimAnswers.set(url, results);
+    if (nominatimAnswers.size > NOMINATIM_ANSWERS_KEPT) nominatimAnswers.delete(nominatimAnswers.keys().next().value!);
+  }
+  const places: RawPlace[] = [];
 
-    for (const entry of Array.isArray(results) ? results : []) {
-      const lat = Number(entry.lat);
-      const lon = Number(entry.lon);
-      const name = cleanText(entry.name ?? entry.display_name?.split(',')[0], 160);
-      if (!name || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-      if (!entry.osm_id || !['node', 'way', 'relation'].includes(entry.osm_type ?? '')) continue;
+  for (const entry of Array.isArray(results) ? results : []) {
+    const lat = Number(entry.lat);
+    const lon = Number(entry.lon);
+    // A tag search also returns unnamed places, whose display name is only
+    // their street: those are not places anyone can ask for by name.
+    const name = cleanText(kind?.requireName ? entry.name : (entry.name ?? entry.display_name?.split(',')[0]), 160);
+    if (!name || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    if (!entry.osm_id || !['node', 'way', 'relation'].includes(entry.osm_type ?? '')) continue;
 
-      const tags: Record<string, string> = { name, ...(entry.extratags ?? {}) };
-      if (entry.category && entry.type) tags[entry.category] = entry.type;
-      for (const [key, value] of Object.entries(entry.address ?? {})) {
-        if (['road', 'suburb', 'city', 'postcode', 'state'].includes(key)) {
-          tags[`addr:${key === 'road' ? 'street' : key}`] = value;
-        }
+    const tags: Record<string, string> = { name, ...(entry.extratags ?? {}) };
+    if (entry.category && entry.type) tags[entry.category] = entry.type;
+    for (const [key, value] of Object.entries(entry.address ?? {})) {
+      if (['road', 'suburb', 'city', 'postcode', 'state'].includes(key)) {
+        tags[`addr:${key === 'road' ? 'street' : key}`] = value;
       }
-
-      places.push({
-        id: `${entry.osm_type}/${entry.osm_id}`,
-        osmType: entry.osm_type as RawPlace['osmType'],
-        osmId: entry.osm_id,
-        name,
-        lat,
-        lon,
-        tags,
-        category: 'custom',
-        categoryLabel: cleanText(entry.type?.replace(/_/g, ' '), 80) || 'Place',
-        source: 'nominatim',
-      });
     }
 
-    return places;
-  } catch {
-    return [];
+    places.push({
+      id: `${entry.osm_type}/${entry.osm_id}`,
+      osmType: entry.osm_type as RawPlace['osmType'],
+      osmId: entry.osm_id,
+      name,
+      lat,
+      lon,
+      tags,
+      category: kind?.category ?? 'custom',
+      categoryLabel: cleanText(entry.type?.replace(/_/g, ' '), 80) || 'Place',
+      source: 'nominatim',
+    });
   }
+
+  return places;
+}
+
+/**
+ * The OSM tags a selector asks for, as Nominatim can search them:
+ * `["tourism"="museum"]` is tourism=museum, and `["amenity"~"^(bar|pub)$"]`
+ * is amenity=bar and amenity=pub. A bare key (`["historic"]`) or a compound
+ * selector has no single tag to search, so gives none.
+ */
+export function tagPairs(selector: string): Array<[string, string]> {
+  const match = /^\["([a-z_:]+)"(?:="([^"]+)"|~"\^\(([^)]+)\)\$")\]$/.exec(selector);
+  if (!match) return [];
+  const [, key, single, alternatives] = match;
+  if (single === undefined && alternatives === undefined) return [];
+  const values = single !== undefined ? [single] : alternatives!.split('|');
+  return values.map((value) => [key!, value]);
+}
+
+/**
+ * Tag searches per search. Nominatim allows one request a second, so this is
+ * a ceiling on time as much as on load: twelve take about thirteen seconds,
+ * which is less than Overpass takes on a good day.
+ */
+const MAX_TAG_SEARCHES = 12;
+
+/**
+ * Which tag searches to run: every kind's main tag first, then every kind's
+ * second, so a search for several kinds gives each of them a turn.
+ */
+export function nominatimTagSearches(resolved: ResolvedKeyword): Array<{ category: string; tag: string }> {
+  if (resolved.generic) return [];
+  const perKind = resolved.categories.map((category) => (
+    category.selectors.flatMap(tagPairs).map(([key, value]) => ({ category: category.id, tag: `[${key}=${value}]` }))
+  ));
+  const out: Array<{ category: string; tag: string }> = [];
+  const seen = new Set<string>();
+  for (let round = 0; out.length < MAX_TAG_SEARCHES; round += 1) {
+    const turn = perKind.map((searches) => searches[round]).filter((search) => search !== undefined);
+    if (turn.length === 0) break;
+    for (const search of turn) {
+      if (out.length >= MAX_TAG_SEARCHES) break;
+      if (seen.has(search.tag)) continue;
+      seen.add(search.tag);
+      out.push(search);
+    }
+  }
+  return out;
+}
+
+/** Nominatim answers at most this many places per search. */
+const NOMINATIM_MAX_RESULTS = 50;
+
+/**
+ * Nominatim, two ways, inside the city's bounding box.
+ *
+ * By tag: `[tourism=museum]` lists the city's museums from the same
+ * OpenStreetMap data Overpass reads, in about a second. On 3 December 2026
+ * overpass-api.de took a minute per query or refused it, and both other
+ * mirrors were down, while this found 19 Karachi museums in 1.9 s.
+ *
+ * By name: the keyword as free text, for places whose tagging does not match
+ * the kind but whose name does.
+ */
+export async function discoverViaNominatim(
+  keyword: string,
+  area: GeoArea,
+  limit: number,
+  resolved?: ResolvedKeyword,
+): Promise<RawPlace[]> {
+  if (!config.discovery.nominatim) return [];
+
+  const places: RawPlace[] = [];
+  for (const search of resolved ? nominatimTagSearches(resolved) : []) {
+    try {
+      places.push(...await nominatimSearch(search.tag, area, NOMINATIM_MAX_RESULTS, {
+        category: search.category,
+        requireName: true,
+      }));
+    } catch {
+      // One kind not answering leaves the others.
+    }
+  }
+
+  const safe = escapeOverpassRegex(keyword);
+  if (safe) {
+    try {
+      places.push(...await nominatimSearch(`${safe} ${area.city}`, area, Math.min(limit, 40)));
+    } catch {
+      // Overpass and Wikidata may still have answered.
+    }
+  }
+
+  return places;
 }

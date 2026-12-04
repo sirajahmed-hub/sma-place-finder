@@ -1,7 +1,7 @@
 import { config } from '../config.js';
 import { mapLimitSettled, chunk } from '../lib/concurrency.js';
 import { fetchJson, HttpError, qs } from '../lib/http.js';
-import { describesPlace } from '../lib/nameMatch.js';
+import { describesPlace, FILLER_WORDS, wordsOf } from '../lib/nameMatch.js';
 import { tourismImagesForPlace } from './tourismImages.js';
 import { cleanText } from '../lib/sanitize.js';
 import { commonsGeoSearch, europeanaSearch, braveImageSearch, flickrGeoSearch } from './imageSources.js';
@@ -367,12 +367,30 @@ export const commonsGatewayQuery = {
     const name = category.replace(/^Category:/, '').replace(/"/g, '').trim();
     return `filetype:bitmap incategory:"${name}"`;
   },
-  near: (lat: number, lon: number, radiusKm: number) => {
+  near: (lat: number, lon: number, radiusKm: number, terms = '') => {
     // Metres, rounded: the search engine takes whole units.
     const metres = Math.max(1, Math.round(Math.min(radiusKm, 10) * 1000));
-    return `filetype:bitmap nearcoord:${metres}m,${lat.toFixed(6)},${lon.toFixed(6)}`;
+    return `filetype:bitmap nearcoord:${metres}m,${lat.toFixed(6)},${lon.toFixed(6)} ${terms}`.trim();
   },
 };
+
+const CJK_NAME = /[぀-ヿ㐀-鿿가-힯]/u;
+
+/**
+ * Search words that name a place, for a query that should only find photos
+ * of it: every word of the name but joining words and the city's own, which
+ * are the words the name check after the lookup also asks for. A Chinese,
+ * Japanese or Korean name is searched whole, as that check matches it. Empty
+ * when nothing is left, so the search falls back to position alone.
+ */
+export function nameQueryTerms(name: string, city: string): string {
+  const trimmed = name.trim();
+  if (CJK_NAME.test(trimmed)) return `"${trimmed.replace(/"/g, '')}"`;
+  const cityWords = new Set(wordsOf(city));
+  return wordsOf(trimmed)
+    .filter((word) => word.length >= 2 && !FILLER_WORDS.has(word) && !cityWords.has(word))
+    .join(' ');
+}
 
 async function commonsImageInfo(titles: string[]): Promise<Map<string, PlaceImage>> {
   const output = new Map<string, PlaceImage>();
@@ -598,6 +616,9 @@ async function openverseSearch(query: string, limit: number): Promise<PlaceImage
     const payload = await fetchJson<{ results?: OpenverseResult[] }>(url, {
       timeoutMs: 25_000,
       retries: 1,
+      // A rate-limited Openverse is skipped, not waited for: Commons and
+      // Wikipedia hold most photos, and its pauses ran to 110 s.
+      maxWaitMs: 2_000,
     });
 
     return (payload.results ?? [])
@@ -813,6 +834,14 @@ export function selectIllustrated<T extends { id: string }>(
 
 export interface ImageLookupOptions {
   city: string;
+  /**
+   * The city as people name it, for search queries: the city as the user
+   * typed it. The geocoder's name can carry an administrative word no photo
+   * mentions, and Commons search needs every word: "Mohatta Palace Karachi
+   * Division" found no files where "Mohatta Palace Karachi" found 100.
+   * Defaults to `city`.
+   */
+  searchCity?: string;
   country: string;
   perPlace?: number;
   /** Set false to skip the (slower) Commons/Unsplash text search. */
@@ -833,6 +862,7 @@ export async function fetchImagesForPlaces(
   options: ImageLookupOptions,
 ): Promise<Map<string, PlaceImage[]>> {
   const perPlace = Math.min(options.perPlace ?? config.imagesPerPlace, config.limits.maxImagesPerPlace);
+  const searchCity = options.searchCity?.trim() || options.city;
   const allowTextSearch = options.allowTextSearch ?? true;
   // The tourism site is asked place by place; past this, a search stops
   // starting new crawls there, so a slow site cannot hold the whole search.
@@ -945,22 +975,28 @@ export async function fetchImagesForPlaces(
           Math.min(wanted * 4, 40),
           commonsApi,
           toPlaceImage,
-          (limit) => commonsFilesViaGateway(
-            commonsGatewayQuery.near(place.lat, place.lon, config.images.geoRadiusKm),
-            limit,
+          // Through the gateway, only the nearby files that name the place.
+          // Every title found costs a share of a one-at-a-time imageinfo
+          // lookup, and of the hundred nearest files almost none survive the
+          // name check below: a Karachi "all places" search spent most of its
+          // photo time resolving files of other buildings, for 79 places that
+          // ended with no photo at all.
+          async () => (await Promise.all(searchNames.map((name) => commonsFilesViaGateway(
+            commonsGatewayQuery.near(place.lat, place.lon, config.images.geoRadiusKm, nameQueryTerms(name, searchCity)),
+            wanted,
             'commons-geo',
-          ),
+          )))).flat(),
         ),
       ];
 
       // 4c. Flickr, restricted to reusable licences and searched by position.
-      if (config.images.flickrApiKey) lookups.push(flickrGeoSearch(place, options.city, wanted));
+      if (config.images.flickrApiKey) lookups.push(flickrGeoSearch(place, searchCity, wanted));
       // 4d. Europeana — museums, monuments and archives, open-reuse items only.
-      if (config.images.europeanaApiKey) lookups.push(europeanaSearch(place, options.city, wanted));
+      if (config.images.europeanaApiKey) lookups.push(europeanaSearch(place, searchCity, wanted));
 
       if (allowTextSearch) {
         for (const term of searchNames) {
-          const query = `${term} ${options.city}`.trim();
+          const query = `${term} ${searchCity}`.trim();
           // 5. Commons free-text search.  6. Openverse, CC-licensed, no key.
           lookups.push(commonsSearch(query, wanted));
           lookups.push(openverseSearch(query, wanted));
@@ -986,7 +1022,7 @@ export async function fetchImagesForPlaces(
 
     // 7. Unsplash last: generic stock, only if a key is configured.
     if (short() && allowTextSearch && config.unsplashAccessKey) {
-      const query = `${place.name} ${options.city} ${options.country}`.trim();
+      const query = `${place.name} ${searchCity} ${options.country}`.trim();
       collected.push(...(await unsplashSearch(query, perPlace - collected.length)));
     }
 
@@ -994,7 +1030,7 @@ export async function fetchImagesForPlaces(
     //    licensed sources above could not fill. One query per place -- it is
     //    paid per request.
     if (short() && allowTextSearch && config.images.braveApiKey) {
-      const query = `${place.name} ${options.city} ${options.country}`.trim();
+      const query = `${place.name} ${searchCity} ${options.country}`.trim();
       collected.push(...(await braveImageSearch(query, perPlace - countTowardsQuota(collected))));
     }
 

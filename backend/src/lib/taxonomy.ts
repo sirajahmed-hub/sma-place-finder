@@ -36,8 +36,17 @@ export const CATEGORIES: PlaceCategory[] = [
   {
     id: 'museum',
     label: 'Museum',
-    match: ['museum', 'museums', 'gallery', 'galleries', 'art gallery'],
-    selectors: ['["tourism"~"^(museum|gallery)$"]'],
+    match: ['museum', 'museums'],
+    // Museums only. OSM's tourism=gallery is mostly commercial galleries,
+    // studios and artists' shops: a Karachi museum search returned a mehndi
+    // artist and a design studio. Galleries are their own kind below.
+    selectors: ['["tourism"="museum"]'],
+  },
+  {
+    id: 'gallery',
+    label: 'Art gallery',
+    match: ['gallery', 'galleries', 'art gallery', 'art galleries'],
+    selectors: ['["tourism"="gallery"]'],
   },
   {
     id: 'cafe',

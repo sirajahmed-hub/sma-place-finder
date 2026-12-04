@@ -1,7 +1,8 @@
 import { kindOf } from '../lib/kinds.js';
 import { config } from '../config.js';
-import { isCancellation } from '../lib/cancel.js';
-import { fetchWithPolicy } from '../lib/http.js';
+import { cancelSignal, isCancellation } from '../lib/cancel.js';
+import { fetchWithPolicy, HttpError } from '../lib/http.js';
+import { FILLER_WORDS, GENERIC_WORDS, sameWord, wordsOf } from '../lib/nameMatch.js';
 import { cleanText, isMostlyNonLatin } from '../lib/sanitize.js';
 import { labelFromTags, type ResolvedKeyword } from '../lib/taxonomy.js';
 import type { GeoArea, OsmType, RawPlace } from '../types.js';
@@ -142,6 +143,50 @@ export function buildOverpassQuery(
 const HEDGE_DELAY_MS = 6_000;
 
 /**
+ * Waits before asking a busy mirror again, in turn, before giving up on it.
+ *
+ * A busy mirror is not a broken one. On 3 December 2026 overpass-api.de
+ * turned a Karachi query away in half a second ("at capacity ... the request
+ * queue is full") and answered the same query a minute later, while both
+ * other mirrors were down. With no retry, the search went ahead on Wikidata
+ * alone: 8 museums instead of 11, Mohatta Palace and Wazir Mansion among the
+ * missing.
+ */
+let busyRetryDelaysMs = [3_000, 6_000, 10_000, 15_000];
+
+/** An answer this quick was a refusal at the door, not a query that ran and failed. */
+const QUICK_REFUSAL_MS = 5_000;
+
+/** Test seam -- shortens the waits between asks of a busy mirror. */
+export function setBusyRetryDelays(delays: number[]): void {
+  busyRetryDelaysMs = delays;
+}
+
+/**
+ * True when a mirror refused the query at once for want of capacity, as
+ * opposed to a gateway timeout minutes long, which is not worth paying twice.
+ */
+function isBusyRefusal(error: unknown, elapsedMs: number): boolean {
+  return error instanceof HttpError
+    && [429, 502, 503, 504].includes(error.status)
+    && elapsedMs < QUICK_REFUSAL_MS;
+}
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    }
+    signal.addEventListener('abort', done);
+  });
+}
+
+/**
  * The mirror that last answered, tried first next time.
  *
  * Mirrors differ in which extracts they carry -- one returned 0 elements for a
@@ -194,26 +239,40 @@ export function resetOverpassHealth(): void {
  * for a city full of them. Empty is kept aside and only used if every mirror
  * agrees the area really is empty.
  */
-async function runQuery(query: string): Promise<OverpassResponse> {
+async function runQuery(query: string, stop?: AbortSignal): Promise<OverpassResponse> {
+  stop?.throwIfAborted();
   const endpoints = orderedEndpoints();
   const errors: string[] = [];
   const controllers = endpoints.map(() => new AbortController());
 
   async function ask(index: number): Promise<OverpassResponse> {
-    const response = await fetchWithPolicy(endpoints[index]!, {
-      method: 'POST',
-      body: new URLSearchParams({ data: query }).toString(),
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      timeoutMs: config.overpassTimeoutMs,
-      // No retry: the failure seen in practice is a gateway timeout minutes
-      // long, and asking the same sick mirror again just pays it twice. The
-      // other mirrors are the retry.
-      retries: 0,
-      signal: controllers[index]!.signal,
-    });
+    const signal = controllers[index]!.signal;
+    let response: Response;
+    for (let attempt = 0; ; attempt += 1) {
+      const started = Date.now();
+      try {
+        response = await fetchWithPolicy(endpoints[index]!, {
+          method: 'POST',
+          body: new URLSearchParams({ data: query }).toString(),
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          timeoutMs: config.overpassTimeoutMs,
+          // No blanket retry: the failure seen in practice is a gateway
+          // timeout minutes long, and asking the same sick mirror again just
+          // pays it twice. The other mirrors are the retry. Only a refusal at
+          // the door is asked again, below.
+          retries: 0,
+          signal,
+        });
+        break;
+      } catch (error) {
+        const delay = busyRetryDelaysMs[attempt];
+        if (delay === undefined || signal.aborted || !isBusyRefusal(error, Date.now() - started)) throw error;
+        await pause(delay, AbortSignal.any([signal, cancelSignal() ?? new AbortController().signal]));
+      }
+    }
 
     const payload = (await response.json()) as OverpassResponse;
 
@@ -301,6 +360,12 @@ async function runQuery(query: string): Promise<OverpassResponse> {
         }, HEDGE_DELAY_MS);
       }
     };
+
+    // The caller has stopped waiting: drop every ask, retries included, so a
+    // busy mirror is not asked again for an answer nobody will read.
+    stop?.addEventListener('abort', () => {
+      if (!decided) finish(() => reject(stop.reason));
+    }, { once: true });
 
     launch();
   });
@@ -393,6 +458,178 @@ function isChainLike(place: RawPlace): boolean {
   return false;
 }
 
+/** A name that only says what kind of place it is: "museum", "Art Gallery". */
+export function isGenericName(name: string): boolean {
+  const words = wordsOf(name);
+  return words.length > 0 && words.every((word) => GENERIC_WORDS.has(word));
+}
+
+/**
+ * A place mapped under a bare kind word ("museum") takes the title of the
+ * English Wikipedia article it is tagged with, when it has one.
+ */
+function nameFromWikipedia(place: RawPlace): RawPlace {
+  if (!isGenericName(place.name)) return place;
+  const title = /^en:(.+)$/.exec(place.tags.wikipedia ?? '')?.[1]?.trim();
+  if (!title || isGenericName(title)) return place;
+  return { ...place, name: title, tags: { ...place.tags, name: title, 'name:osm': place.name } };
+}
+
+/** Two records of one place, as one: the richer record wins, the other fills its gaps. */
+function mergeRecords(existing: RawPlace, candidate: RawPlace): RawPlace {
+  const [base, other] = informationScore(candidate) > informationScore(existing)
+    ? [candidate, existing]
+    : [existing, candidate];
+  const merged: RawPlace = { ...base, tags: { ...other.tags, ...base.tags } };
+  // The richer record can carry the poorer name.
+  if (isGenericName(base.name) && !isGenericName(other.name)) {
+    merged.name = other.name;
+    merged.tags.name = other.name;
+  }
+  // Nominatim's records know no kind; the other source's does.
+  if (base.category === 'custom' && other.category !== 'custom') {
+    merged.category = other.category;
+    merged.categoryLabel = other.categoryLabel;
+  }
+  return merged;
+}
+
+/** How far apart two records of one Wikidata item may sit and still be merged. */
+const SAME_ITEM_METERS = 2_000;
+
+/**
+ * One Wikidata item is one place, whatever each source calls it. A Karachi
+ * museum search listed an OSM node named just "museum" (Q2157417) beside
+ * Wikidata's own record of the Pakistan Maritime Museum, the same item.
+ * Branches of a chain are left alone: mappers sometimes give every branch
+ * the brand's item.
+ */
+function mergeByWikidata(places: RawPlace[]): RawPlace[] {
+  const kept: RawPlace[] = [];
+  const byItem = new Map<string, number>();
+
+  for (const place of places) {
+    const item = isChainLike(place) ? undefined : place.tags.wikidata?.trim();
+    const index = item ? byItem.get(item) : undefined;
+
+    if (index !== undefined && distanceMeters(kept[index]!, place) <= SAME_ITEM_METERS) {
+      kept[index] = mergeRecords(kept[index]!, place);
+      continue;
+    }
+    if (item && index === undefined) byItem.set(item, kept.length);
+    kept.push(place);
+  }
+
+  return kept;
+}
+
+/**
+ * How far apart two differently named records may sit and still be one place.
+ * Measured in Karachi: the pairs below sat 32, 46 and 362 metres apart, the
+ * last because Wikidata places the PAF Museum by its gate.
+ */
+const NAME_VARIANT_METERS = 500;
+/** The same, when the shorter name says only what kind of place it is. */
+const GENERIC_VARIANT_METERS = 150;
+
+/** A name's words, joining words dropped: "Museum of Pakistan" -> museum, pakistan. */
+function nameWords(name: string): string[] {
+  return wordsOf(name).filter((word) => !FILLER_WORDS.has(word));
+}
+
+/**
+ * The words of `name`, with an acronym spelled out when `other` spells it:
+ * "PAF Museum" against "Pakistan Air Force Museum" reads as pakistan, air,
+ * force, museum.
+ */
+function spelledOut(name: string, other: string[]): string[] {
+  const out: string[] = [];
+  for (const token of name.normalize('NFC').split(/[^\p{L}\p{N}]+/u).filter(Boolean)) {
+    if (/^\p{Lu}{2,6}$/u.test(token)) {
+      const letters = token.toLowerCase();
+      const start = other.findIndex((_, index) => (
+        index + letters.length <= other.length
+        && [...letters].every((letter, offset) => other[index + offset]!.startsWith(letter))
+      ));
+      if (start >= 0) {
+        out.push(...other.slice(start, start + letters.length));
+        continue;
+      }
+    }
+    out.push(...nameWords(token));
+  }
+  return out;
+}
+
+/**
+ * Whether two records a short walk apart are one place under two names: one
+ * name holds every word of the other, acronyms spelled out. A Karachi museum
+ * search listed each of these twice, once from OpenStreetMap and once from
+ * Wikidata or a second OSM element:
+ *   PAF Museum           /  Pakistan Air Force Museum
+ *   MagnifiScience Centre  /  TDF MagnifiScience Centre
+ *   National Museum      /  National Museum of Pakistan
+ * "National History Museum" and "Karachi Zoo Museum", 50 m apart, stay two:
+ * neither name holds the other.
+ */
+function isNameVariant(a: RawPlace, b: RawPlace, meters: number): boolean {
+  if (a.category !== b.category && a.category !== 'custom' && b.category !== 'custom') return false;
+  // Two Wikidata items are two places, however alike their names.
+  const qa = a.tags.wikidata?.trim();
+  const qb = b.tags.wikidata?.trim();
+  if (qa && qb && qa !== qb) return false;
+  // Branches of a chain legitimately share most of a name.
+  if (a.tags.brand || b.tags.brand || a.tags['brand:wikidata'] || b.tags['brand:wikidata']) return false;
+
+  const wordsA = spelledOut(a.name, nameWords(b.name));
+  const wordsB = spelledOut(b.name, nameWords(a.name));
+  const [shorter, longer] = wordsA.length <= wordsB.length ? [wordsA, wordsB] : [wordsB, wordsA];
+  if (shorter.length === 0) return false;
+  if (!shorter.every((word) => longer.some((candidate) => sameWord(candidate, word)))) return false;
+
+  const generic = shorter.every((word) => GENERIC_WORDS.has(word) || /^\d+$/.test(word));
+  return meters <= (generic ? GENERIC_VARIANT_METERS : NAME_VARIANT_METERS);
+}
+
+/** One record for a place found under two names; the fuller name leads, the other is kept as alt_name. */
+function mergeNameVariants(places: RawPlace[]): RawPlace[] {
+  const kept: RawPlace[] = [];
+  const latitudeSpan = NAME_VARIANT_METERS / 111_000;
+
+  for (const place of places) {
+    const index = kept.findIndex((existing) => {
+      if (Math.abs(existing.lat - place.lat) > latitudeSpan || isChainLikeValue(existing) || isChainLikeValue(place)) {
+        return false;
+      }
+      return isNameVariant(existing, place, distanceMeters(existing, place));
+    });
+    if (index === -1) {
+      kept.push(place);
+      continue;
+    }
+
+    const existing = kept[index]!;
+    const merged = mergeRecords(existing, place);
+    const names = [existing.name, place.name];
+    const fuller = names.reduce((best, name) => (name.length > best.length ? name : best));
+    const others = names.filter((name) => name !== fuller);
+    const alternatives = new Set([
+      ...(merged.tags.alt_name ?? '').split(';').map((name) => name.trim()).filter(Boolean),
+      ...others,
+    ]);
+    merged.name = fuller;
+    merged.tags = { ...merged.tags, name: fuller, alt_name: [...alternatives].join(';') };
+    kept[index] = merged;
+  }
+
+  return kept;
+}
+
+/** A branch of something by what it is (a cafe, a bank), whoever runs it. */
+function isChainLikeValue(place: RawPlace): boolean {
+  return ['shop', 'amenity', 'tourism', 'healthcare', 'office'].some((key) => CHAIN_VALUES.has(place.tags[key] ?? ''));
+}
+
 /**
  * OSM holds one real-world place in several ways: as a node *and* a building
  * way, and — for anything long or large — as dozens of separate segments that
@@ -408,7 +645,7 @@ function isChainLike(place: RawPlace): boolean {
 export function dedupePlaces(places: RawPlace[]): RawPlace[] {
   const byName = new Map<string, RawPlace[]>();
 
-  for (const place of places) {
+  for (const place of mergeByWikidata(places.map(nameFromWikipedia))) {
     // Normalising to letters/digits also folds "Great Wall (Jinshanling)"-style
     // punctuation variants onto the same key.
     const key = place.name.toLowerCase().replace(/[^a-z0-9㐀-鿿]+/g, '');
@@ -436,12 +673,7 @@ export function dedupePlaces(places: RawPlace[]): RawPlace[] {
       }
 
       mergedInto.set(matchIndex, (mergedInto.get(matchIndex) ?? 1) + 1);
-      const existing = kept[matchIndex]!;
-      if (informationScore(candidate) > informationScore(existing)) {
-        kept[matchIndex] = { ...candidate, tags: { ...existing.tags, ...candidate.tags } };
-      } else {
-        kept[matchIndex] = { ...existing, tags: { ...candidate.tags, ...existing.tags } };
-      }
+      kept[matchIndex] = mergeRecords(kept[matchIndex]!, candidate);
     }
 
     kept.forEach((place, index) => {
@@ -452,7 +684,7 @@ export function dedupePlaces(places: RawPlace[]): RawPlace[] {
     output.push(...kept);
   }
 
-  return output;
+  return mergeNameVariants(output);
 }
 
 export interface OverpassSearchResult {
@@ -465,13 +697,15 @@ export async function searchOverpass(
   resolved: ResolvedKeyword,
   area: GeoArea,
   limit: number,
+  /** Aborting it stops every mirror ask; the search rejects with its reason. */
+  stop?: AbortSignal,
 ): Promise<OverpassSearchResult> {
   // Over-fetch: most elements are unnamed and get dropped below, and same-named
   // segments then collapse, so the raw pull must be far larger than the target.
   // The 3000 ceiling is Overpass politeness, not a product decision.
   const fetchLimit = Math.min(3000, Math.max(limit * 6, 150));
   const query = buildOverpassQuery(resolved, area, fetchLimit);
-  const payload = await runQuery(query);
+  const payload = await runQuery(query, stop);
   const elements = payload.elements ?? [];
 
   const places: RawPlace[] = [];

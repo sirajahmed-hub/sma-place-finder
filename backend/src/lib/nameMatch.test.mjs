@@ -26,6 +26,22 @@ describe('describesPlace', () => {
     for (const [title, place] of wrong) assert.equal(describesPlace(title, [place], city), false, `${place} took "${title}"`);
   });
 
+  it('rejects photos that share only a neighbourhood or one word with the place', () => {
+    // A Karachi museum search of 3 December 2026 found these near the places.
+    const karachi = 'Karachi Division';
+    const wrong = [
+      ['PK Karachi asv2020-02 img15 Clifton Beach.jpg', 'Clifton Art Gallery'],
+      ['PK Karachi asv2020-02 img56 Dolmen Mall Clifton.jpg', 'Clifton Art Gallery'],
+      ['PK Karachi asv2020-02 img86 Zoo gate.jpg', 'Karachi Zoo Museum'],
+      ['Habib Bank Plaza.jpg | Habib Bank Plaza, a bank tower in Karachi, Pakistan', 'State Bank of Pakistan Museum & Art Gallery'],
+    ];
+    for (const [title, place] of wrong) assert.equal(describesPlace(title, [place], karachi), false, `${place} took "${title}"`);
+
+    assert.ok(describesPlace('Side view of Mohatta Palace 2016.jpg', ['Mohatta Palace'], karachi));
+    assert.ok(describesPlace('Pia planetarium farrah 2.jpg', ['PIA Planetarium'], karachi));
+    assert.ok(describesPlace('Wazir Mansion, Kharadar 09.jpg', ['Wazir Mansion'], karachi));
+  });
+
   it('keeps photos that name the place', () => {
     assert.ok(describesPlace('SZ Shenzhen Museum entrance building name Aug-2010.jpg', ['Shenzhen Museum'], city));
     assert.ok(describesPlace('Shenzhen Science and Technology Museum (3).jpg', ['Shenzhen Science & Technology Museum'], city));

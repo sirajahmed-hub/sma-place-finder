@@ -1,10 +1,10 @@
-import sharp from 'sharp';
 import { config } from '../config.js';
 import { tourismSourceFor } from '../data/tourismSources.js';
 import { createLimiter } from '../lib/concurrency.js';
 import { fetchPublicImage } from '../lib/publicUrl.js';
 import { isCrawlAllowed } from '../lib/robots.js';
 import { cleanText } from '../lib/sanitize.js';
+import { loadSharp } from '../lib/sharp.js';
 import type { PlaceImage } from '../types.js';
 import { crawlForTerms } from './siteCrawl.js';
 
@@ -332,6 +332,9 @@ const HEAD_BYTES = 64 * 1024;
  */
 async function imageSize(url: string, referer?: string): Promise<{ width: number; height: number } | null> {
   if (sizeCache.has(url)) return sizeCache.get(url)!;
+
+  const sharp = await loadSharp();
+  if (!sharp) return null; // cannot measure it, so it cannot count as HD
 
   const read = async (headBytes?: number) => {
     const { buffer } = await fetchPublicImage(url, { headBytes, referer });

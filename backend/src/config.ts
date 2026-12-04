@@ -187,6 +187,13 @@ export const config = {
   userAgent: resolveUserAgent(),
 
   nominatimUrl: str(process.env.NOMINATIM_URL, 'https://nominatim.openstreetmap.org').replace(/\/+$/, ''),
+  /**
+   * Locates the city when Nominatim refuses. Photon (by Komoot) searches the
+   * same OpenStreetMap data but gives no outline, only a box. On 3 December
+   * 2026 Nominatim answered this network with "629 Unknown Error" after a
+   * morning of searches, and every search failed at its first step.
+   */
+  photonUrl: str(process.env.PHOTON_URL, 'https://photon.komoot.io').replace(/\/+$/, ''),
   // Worldwide mirrors only. overpass.osm.ch was here, but it holds only
   // Switzerland and answers "nothing" for everywhere else.
   overpassEndpoints: list(process.env.OVERPASS_ENDPOINTS, [
@@ -195,6 +202,17 @@ export const config = {
     'https://overpass.private.coffee/api/interpreter',
   ]),
   overpassTimeoutMs: num(process.env.OVERPASS_TIMEOUT_MS, 90_000),
+  /**
+   * How long a search waits for Overpass and Wikidata, counted from the start
+   * of the search for places. Past it, a source that has not answered is
+   * dropped as soon as any source has found places (with none, the search
+   * waits on). Nominatim reads the same OpenStreetMap data as Overpass, so
+   * little is lost. On 3 December 2026 the only working Overpass mirror took
+   * 55-90 s per query or refused it outright, where a healthy one answers a
+   * city in under 15 s; Wikidata answered museum queries in 6-19 s and timed
+   * out on "all places" after 45 s. OVERPASS_WAIT_MS is the older name.
+   */
+  discoveryWaitMs: num(process.env.DISCOVERY_WAIT_MS ?? process.env.OVERPASS_WAIT_MS, 25_000),
   /**
    * Ceiling on results per search. Raised well above the old 60 so a city can
    * be exported exhaustively; the cost is time, not correctness — every place

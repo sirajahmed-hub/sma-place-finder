@@ -26,6 +26,7 @@ const nextSlotAt = new Map<string, number>();
 
 const HOST_MIN_INTERVAL_MS: Array<[RegExp, number]> = [
   [/nominatim/i, 1100],
+  [/photon/i, 1000],
   [/overpass/i, 1500],
   [/wikimedia|wikipedia|wikidata/i, 120],
   [/api\.unsplash\.com/i, 250],
@@ -56,12 +57,36 @@ function reserveSlot(host: string): number {
  */
 const hostCooldownUntil = new Map<string, number>();
 
-function noteBackoff(host: string, delayMs: number): void {
-  const until = Date.now() + delayMs;
-  if (until > (hostCooldownUntil.get(host) ?? 0)) hostCooldownUntil.set(host, until);
+/**
+ * The whole pause each host asked for. The cooldown above is capped at
+ * MAX_RETRY_SLEEP_MS, as it always was; this is only for requests that set
+ * maxWaitMs, so they can fail at once instead of sleeping.
+ */
+const hostAskedUntil = new Map<string, number>();
+
+/** The longest one sleep before a retry, whatever the server asked for. */
+const MAX_RETRY_SLEEP_MS = 15_000;
+
+function noteBackoff(host: string, delayMs: number, askedMs = delayMs): void {
+  const now = Date.now();
+  if (now + delayMs > (hostCooldownUntil.get(host) ?? 0)) hostCooldownUntil.set(host, now + delayMs);
+  if (now + askedMs > (hostAskedUntil.get(host) ?? 0)) hostAskedUntil.set(host, now + askedMs);
 }
 
-async function waitOutCooldown(host: string): Promise<void> {
+/** How much longer the host asked to be left alone, in ms. */
+function pauseLeft(host: string): number {
+  return Math.max(hostCooldownUntil.get(host) ?? 0, hostAskedUntil.get(host) ?? 0) - Date.now();
+}
+
+/**
+ * Sleeps out the host's cooldown, or fails at once when the pause it asked
+ * for is longer than the caller will wait.
+ */
+async function waitOutCooldown(host: string, url: string, maxWaitMs: number): Promise<void> {
+  const asked = pauseLeft(host);
+  if (asked > maxWaitMs) {
+    throw new HttpError(429, url, `${host} asked for a pause of ${Math.ceil(asked / 1000)} s`);
+  }
   const wait = (hostCooldownUntil.get(host) ?? 0) - Date.now();
   if (wait > 0) await sleep(wait);
 }
@@ -165,12 +190,23 @@ export interface FetchOptions extends Omit<RequestInit, 'signal'> {
    * losers as soon as one answers.
    */
   signal?: AbortSignal;
+  /**
+   * The longest this request will wait for the host to be ready again after
+   * a 429 or 503. Past it, the request fails at once, and so does every
+   * request after it until the host's pause is over. For optional sources:
+   * on 3 December 2026 Openverse asked for 110 s pauses, each place slept
+   * 15 s on it and retried, and a photo search with nothing else to wait on
+   * took 110 s instead of 35. Default: no limit.
+   */
+  maxWaitMs?: number;
 }
 
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
 
 export async function fetchWithPolicy(url: string, options: FetchOptions = {}): Promise<Response> {
-  const { timeoutMs = 30_000, retries = 2, skipThrottle = false, headers, signal: caller, ...rest } = options;
+  const {
+    timeoutMs = 30_000, retries = 2, skipThrottle = false, maxWaitMs = Infinity, headers, signal: caller, ...rest
+  } = options;
   const host = new URL(url).host;
 
   // Cancelling a batch has to reach the request in flight, not just the gap
@@ -186,7 +222,7 @@ export async function fetchWithPolicy(url: string, options: FetchOptions = {}): 
     cancel?.throwIfAborted();
     if (isOffline() && attempt > 0) throw new OfflineError();
 
-    await waitOutCooldown(host);
+    await waitOutCooldown(host, url, maxWaitMs);
     cancel?.throwIfAborted();
 
     if (!skipThrottle) {
@@ -210,13 +246,12 @@ export async function fetchWithPolicy(url: string, options: FetchOptions = {}): 
 
       if (RETRYABLE_STATUS.has(response.status)) {
         const retryAfter = Number(response.headers.get('retry-after'));
-        const backoff = Number.isFinite(retryAfter) && retryAfter > 0
-          ? Math.min(retryAfter * 1000, 15_000)
-          : 800 * 2 ** attempt;
+        const asked = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 0;
+        const backoff = asked > 0 ? Math.min(asked, MAX_RETRY_SLEEP_MS) : 800 * 2 ** attempt;
         // "Too many" and "unavailable" are about the host, not this request:
         // hold everything bound for it, even when this request is out of retries.
-        if (response.status === 429 || response.status === 503) noteBackoff(host, backoff);
-        if (attempt < retries) {
+        if (response.status === 429 || response.status === 503) noteBackoff(host, backoff, asked || backoff);
+        if (attempt < retries && backoff <= maxWaitMs) {
           await sleep(backoff);
           continue;
         }
@@ -238,8 +273,10 @@ export async function fetchWithPolicy(url: string, options: FetchOptions = {}): 
       lastError = error;
       noteUpstreamFailure(error);
       if (cancel?.aborted) throw cancel.reason;
-      // A non-retryable HTTP error should surface immediately.
+      // A non-retryable HTTP error should surface immediately, and so should
+      // one whose host asked for a longer pause than this request will wait.
       if (error instanceof HttpError && !RETRYABLE_STATUS.has(error.status)) throw error;
+      if (pauseLeft(host) > maxWaitMs) throw error;
       if (attempt === retries) break;
       await sleep(800 * 2 ** attempt);
     }
@@ -296,6 +333,7 @@ async function downloadBuffer(
 /** Test seam -- forgets cooldowns and lane state between tests. */
 export function resetHttpPolicy(): void {
   hostCooldownUntil.clear();
+  hostAskedUntil.clear();
   laneStates.clear();
 }
 

@@ -1,5 +1,5 @@
 import { config } from '../config.js';
-import { fetchJson, qs } from '../lib/http.js';
+import { fetchJson, HttpError, qs } from '../lib/http.js';
 import { cleanText } from '../lib/sanitize.js';
 import type { GeoArea, OsmType } from '../types.js';
 
@@ -16,6 +16,89 @@ interface NominatimResult {
   type?: string;
   class?: string;
   address?: Record<string, string>;
+  geojson?: { type?: string; coordinates?: unknown };
+}
+
+/** [lon, lat] pairs, closed or not. */
+type Ring = Array<[number, number]>;
+/** Each polygon is its outer ring followed by any holes. */
+type Boundary = Ring[][];
+
+/**
+ * The outline of each area geocoded in this process. Kept beside the area
+ * rather than on it: the area is sent to the browser and cached with every
+ * result, and the outline is only needed while the search runs.
+ */
+const boundaries = new WeakMap<GeoArea, Boundary>();
+
+function toBoundary(geojson: NominatimResult['geojson']): Boundary | undefined {
+  const isRing = (value: unknown): value is Ring => Array.isArray(value) && value.length >= 3
+    && value.every((point) => Array.isArray(point) && Number.isFinite(point[0]) && Number.isFinite(point[1]));
+  const toPolygon = (value: unknown): Ring[] | undefined => (
+    Array.isArray(value) && value.length > 0 && value.every(isRing) ? value as Ring[] : undefined
+  );
+  if (geojson?.type === 'Polygon') {
+    const polygon = toPolygon(geojson.coordinates);
+    return polygon ? [polygon] : undefined;
+  }
+  if (geojson?.type === 'MultiPolygon' && Array.isArray(geojson.coordinates)) {
+    const polygons = geojson.coordinates.map(toPolygon);
+    return polygons.every(Boolean) && polygons.length > 0 ? polygons as Ring[][] : undefined;
+  }
+  return undefined;
+}
+
+/** Even-odd test of a point against one ring, in degrees. */
+function insideRing(ring: Ring, lon: number, lat: number): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+    const [xi, yi] = ring[i]!;
+    const [xj, yj] = ring[j]!;
+    if ((yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+/** Metres from a point to the nearest edge of a ring, on a local flat projection. */
+function metresToRing(ring: Ring, lon: number, lat: number): number {
+  const kx = 111_320 * Math.cos((lat * Math.PI) / 180);
+  const ky = 110_540;
+  let best = Infinity;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+    const ax = (ring[j]![0] - lon) * kx;
+    const ay = (ring[j]![1] - lat) * ky;
+    const bx = (ring[i]![0] - lon) * kx;
+    const by = (ring[i]![1] - lat) * ky;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const length = dx * dx + dy * dy;
+    const t = length === 0 ? 0 : Math.max(0, Math.min(1, -(ax * dx + ay * dy) / length));
+    best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+  }
+  return best;
+}
+
+/**
+ * Slack for a place just outside the line: Wikidata places a site by any
+ * point of it, and the outline is simplified to about 100 m.
+ */
+const BOUNDARY_SLACK_METERS = 1_000;
+
+/**
+ * Whether a point lies in the area's boundary, give or take a kilometre.
+ *
+ * Overpass searches the boundary itself, but Wikidata and Nominatim are asked
+ * for the bounding box, which for an irregular area takes in its neighbours:
+ * a Karachi museum search listed the Archaeological Museum at Banbhore, in
+ * Thatta District, 60 km out. True whenever the boundary is not known.
+ */
+export function isWithinArea(area: GeoArea, point: { lat: number; lon: number }): boolean {
+  const boundary = boundaries.get(area);
+  if (!boundary) return true;
+  const { lat, lon } = point;
+  return boundary.some(([outer, ...holes]) => (
+    insideRing(outer!, lon, lat) && !holes.some((hole) => insideRing(hole, lon, lat))
+  )) || boundary.some(([outer]) => metresToRing(outer!, lon, lat) <= BOUNDARY_SLACK_METERS);
 }
 
 export class GeocodeError extends Error {
@@ -72,7 +155,7 @@ function toGeoArea(result: NominatimResult, city: string, country: string): GeoA
     ]
     : [south, west, north, east];
 
-  return {
+  const area: GeoArea = {
     displayName: cleanText(result.display_name, 300),
     city: cleanText(result.address?.city ?? result.address?.town ?? result.address?.state ?? city, 120) || city,
     country: cleanText(result.address?.country ?? country, 120) || country,
@@ -85,6 +168,9 @@ function toGeoArea(result: NominatimResult, city: string, country: string): GeoA
     areaId: toAreaId(result.osm_type, result.osm_id),
     ...(clipped ? { clipped: true } : {}),
   };
+  const boundary = toBoundary(result.geojson);
+  if (boundary) boundaries.set(area, boundary);
+  return area;
 }
 
 /**
@@ -93,8 +179,13 @@ function toGeoArea(result: NominatimResult, city: string, country: string): GeoA
  * then a free-form one.
  */
 export async function geocodeCity(city: string, country: string): Promise<GeoArea> {
+  const key = `${city.trim()}|${country.trim()}`.toLowerCase();
+  const known = located.get(key);
+  if (known) return known;
+
   const base = `${config.nominatimUrl}/search`;
-  const common = { format: 'jsonv2', limit: 5, addressdetails: 1 };
+  // The outline, simplified to about 100 m: a few kilobytes for Karachi.
+  const common = { format: 'jsonv2', limit: 5, addressdetails: 1, polygon_geojson: 1, polygon_threshold: 0.001 };
 
   const attempts: string[] = [
     `${base}?${qs({ ...common, city, country })}`,
@@ -102,8 +193,12 @@ export async function geocodeCity(city: string, country: string): Promise<GeoAre
   ];
 
   const errors: string[] = [];
+  const remember = (area: GeoArea) => {
+    located.set(key, area);
+    return area;
+  };
 
-  for (const url of attempts) {
+  for (const url of nominatimRefusing() ? [] : attempts) {
     try {
       const results = await fetchJson<NominatimResult[]>(url, { timeoutMs: 20_000, retries: 1 });
       if (!Array.isArray(results) || results.length === 0) continue;
@@ -111,16 +206,130 @@ export async function geocodeCity(city: string, country: string): Promise<GeoAre
       // Prefer administrative boundaries (relations) over stray POIs that
       // happen to share the city's name.
       const ranked = [...results].sort((a, b) => rank(b) - rank(a));
-      return toGeoArea(ranked[0]!, city, country);
+      return remember(toGeoArea(ranked[0]!, city, country));
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error));
+      noteNominatimError(error);
+      if (nominatimRefusing()) break;
     }
   }
 
+  // Nominatim refused, failed or found nothing: ask Photon. Not remembered:
+  // Photon gives no outline, so Nominatim is asked again once it is back.
+  try {
+    const found = await geocodeViaPhoton(city, country);
+    if (found) return found;
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error));
+  }
+
+  if (nominatimRefusing()) {
+    throw new GeocodeError(
+      `Could not locate "${city}, ${country}": OpenStreetMap's place-name service (Nominatim) is refusing ` +
+        'requests from this network for now (after heavy use; it lifts by itself, often within a few hours), and the backup ' +
+        'geocoder did not find it either. Try again later.' + (errors.length ? ` (${errors.join('; ')})` : ''),
+    );
+  }
   throw new GeocodeError(
     `Could not locate "${city}, ${country}". Check the spelling, or try the English name.` +
       (errors.length ? ` (${errors.join('; ')})` : ''),
   );
+}
+
+/**
+ * Every city located in this process, by "city|country". A city does not
+ * move, and asking again cost a Nominatim request per search: a morning of
+ * Karachi searches ended with Nominatim refusing this network.
+ */
+const located = new Map<string, GeoArea>();
+
+/**
+ * Statuses with which Nominatim turns a client away rather than failing one
+ * request: 403 blocked, 429 too many, 509 over the bandwidth allowance, and
+ * 629, which its servers sent this network on 3 December 2026.
+ */
+const NOMINATIM_REFUSAL_STATUS = new Set([403, 429, 509, 629]);
+/** How long after a refusal nothing more is sent to Nominatim. */
+const NOMINATIM_REFUSAL_PAUSE_MS = 10 * 60_000;
+let nominatimRefusedUntil = 0;
+
+/**
+ * Whether Nominatim refused this network in the last ten minutes. While it
+ * does, asking again only prolongs the block, so callers skip it.
+ */
+export function nominatimRefusing(now = Date.now()): boolean {
+  return now < nominatimRefusedUntil;
+}
+
+/** Records a refusal from Nominatim; other errors are left alone. */
+export function noteNominatimError(error: unknown, now = Date.now()): void {
+  if (error instanceof HttpError && NOMINATIM_REFUSAL_STATUS.has(error.status)) {
+    nominatimRefusedUntil = Math.max(nominatimRefusedUntil, now + NOMINATIM_REFUSAL_PAUSE_MS);
+  }
+}
+
+interface PhotonFeature {
+  geometry?: { type?: string; coordinates?: unknown };
+  properties?: {
+    osm_type?: string;
+    osm_id?: number;
+    osm_key?: string;
+    osm_value?: string;
+    type?: string;
+    name?: string;
+    state?: string;
+    country?: string;
+    countrycode?: string;
+    /** [west, north, east, south] */
+    extent?: [number, number, number, number];
+  };
+}
+
+const PHOTON_OSM_TYPES: Record<string, string> = { R: 'relation', W: 'way', N: 'node' };
+/** Half the side of the box round a city Photon knows only as a point (~15 km). */
+const POINT_HALF_SPAN_DEG = 0.15;
+
+/**
+ * Photon's answer in the shape Nominatim gives, so the same checks and
+ * clipping apply. Undefined for anything that is not a settlement or area.
+ */
+export function fromPhoton(feature: PhotonFeature): NominatimResult | undefined {
+  const props = feature.properties ?? {};
+  const point = feature.geometry?.coordinates;
+  if (!Array.isArray(point) || !Number.isFinite(point[0]) || !Number.isFinite(point[1])) return undefined;
+  if (props.osm_key !== 'place' && props.osm_key !== 'boundary') return undefined;
+  const [lon, lat] = point as [number, number];
+  const extent = Array.isArray(props.extent) && props.extent.length === 4 && props.extent.every(Number.isFinite)
+    ? props.extent
+    : [lon - POINT_HALF_SPAN_DEG, lat + POINT_HALF_SPAN_DEG, lon + POINT_HALF_SPAN_DEG, lat - POINT_HALF_SPAN_DEG];
+  const [west, north, east, south] = extent;
+  return {
+    place_id: props.osm_id ?? 0,
+    osm_type: PHOTON_OSM_TYPES[props.osm_type ?? ''],
+    osm_id: props.osm_id,
+    lat: String(lat),
+    lon: String(lon),
+    display_name: [props.name, props.state, props.country].filter(Boolean).join(', '),
+    boundingbox: [String(south), String(north), String(west), String(east)],
+    class: props.osm_key,
+    type: props.osm_key === 'boundary' ? 'administrative' : props.osm_value,
+    address: {
+      ...(props.name ? { city: props.name } : {}),
+      ...(props.country ? { country: props.country } : {}),
+      ...(props.countrycode ? { country_code: props.countrycode.toLowerCase() } : {}),
+    },
+  };
+}
+
+async function geocodeViaPhoton(city: string, country: string): Promise<GeoArea | undefined> {
+  const url = `${config.photonUrl}/api/?${qs({ q: `${city}, ${country}`, limit: 5, lang: 'en' })}`;
+  const payload = await fetchJson<{ features?: PhotonFeature[] }>(url, { timeoutMs: 20_000, retries: 1 });
+  const wanted = country.trim().toLowerCase();
+  const inCountry = (result: NominatimResult) => !wanted || (result.address?.country ?? '').toLowerCase() === wanted;
+  const results = (payload.features ?? []).map(fromPhoton).filter((result): result is NominatimResult => !!result);
+  // In the country asked for, then as Nominatim's answers are ranked.
+  const ranked = results.sort((a, b) => Number(inCountry(b)) - Number(inCountry(a)) || rank(b) - rank(a));
+  return ranked[0] ? toGeoArea(ranked[0], city, country) : undefined;
 }
 
 /** Test seam. */

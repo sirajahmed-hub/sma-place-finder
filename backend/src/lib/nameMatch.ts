@@ -6,10 +6,11 @@
  * test. Without it, a Shenzhen batch filled museum folders with whatever a
  * prolific photographer had uploaded nearby: a Mazda, an air-conditioner, a
  * metro platform, Pizza Hut. A photo now counts when its own words name the
- * place: every distinctive word of one of its names ("Science", "Technology"
- * in Shenzhen Science & Technology Museum), or, when a name has none
- * ("Shenzhen Museum"), the whole name as a phrase. Chinese, Japanese and
- * Korean names are matched as written.
+ * place: every word of one of its names bar the city and joining words
+ * ("Science", "Technology", "Museum" in Shenzhen Science & Technology
+ * Museum), or, when a name has nothing distinctive ("Shenzhen Museum"), the
+ * whole name as a phrase. Chinese, Japanese and Korean names are matched as
+ * written.
  */
 
 /** Words that say what kind of place it is, not which one. */
@@ -20,6 +21,12 @@ export const GENERIC_WORDS = new Set((
   + 'bridge monument memorial theatre theater centre center hotel restaurant cafe bar pub beach lake '
   + 'island hill mountain river street road apartment temple mosque shrine station building '
   + 'china chinese province district').split(' '));
+
+/** Words that join a name together but say nothing about the place. */
+export const FILLER_WORDS = new Set('the and of de la le les des del der die das los las von van di da du et und'.split(' '));
+
+/** Words naming the region around a place rather than the place itself. */
+const REGION_WORDS = new Set('china chinese province district division'.split(' '));
 
 /** Lowercased and stripped of accents, so "Košice" matches "kosice". */
 export function fold(value: string): string {
@@ -60,7 +67,12 @@ export function describesPlace(text: string, names: string[], city?: string): bo
     if (words.length === 0) return false;
     const distinctive = words.filter((word) => word.length >= 3 && !GENERIC_WORDS.has(word) && !cityWords.has(word));
     if (distinctive.length > 0) {
-      return distinctive.every((word) => have.some((candidate) => sameWord(candidate, word)));
+      // Every word of the name, the generic ones included: one distinctive
+      // word is often a neighbourhood. "Clifton Art Gallery" took Clifton
+      // Beach and a Clifton mall on "Clifton" alone, and "Karachi Zoo Museum"
+      // took the zoo's elephants on "Zoo".
+      const required = words.filter((word) => !FILLER_WORDS.has(word) && !REGION_WORDS.has(word) && !cityWords.has(word));
+      return required.every((word) => have.some((candidate) => sameWord(candidate, word)));
     }
     // Nothing distinctive ("Shenzhen Museum"): the whole name, as a phrase.
     return joined.includes(` ${words.join(' ')} `);

@@ -7,11 +7,11 @@ import { resolveKeyword } from '../lib/taxonomy.js';
 import { buildTravelLinks } from '../lib/travelLinks.js';
 import { cacheKeyFor, getStore } from './cache.js';
 import { discoverViaNominatim, discoverViaWikidata } from './discovery.js';
-import { geocodeCity } from './geocode.js';
+import { geocodeCity, isWithinArea } from './geocode.js';
 import { runGoogleSearch } from './googleSearch.js';
 import { fetchImagesForPlaces, selectIllustrated, isCommonsUnreachable, isCommonsViaGateway } from './images.js';
 import { enrichPlaces, type EnrichedPlace } from './llm.js';
-import { dedupePlaces, informationScore, searchOverpass } from './overpass.js';
+import { dedupePlaces, informationScore, OverpassError, searchOverpass, type OverpassSearchResult } from './overpass.js';
 import { setStage, type SearchProgress } from './progress.js';
 import { semanticDedupe } from './semanticDedupe.js';
 import { applyEnglishNames } from './translate.js';
@@ -154,6 +154,23 @@ function countryLinks(reference: CountryReference | undefined): SourceLink[] {
   return out;
 }
 
+type Settled<T> = { ok: true; result: T } | { ok: false; error: unknown };
+
+/**
+ * Waits for `promise` until the clock reaches `at` (epoch ms), then gives up
+ * on it: resolves to the value, or to null when time ran out first. An
+ * already-settled promise wins even when the time has passed.
+ */
+export async function beforeDeadline<T>(promise: Promise<T>, at: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), Math.max(0, at - Date.now())); });
+  try {
+    return await Promise.race([promise, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Collect unique sources used during the search. */
 function collectSources(
   places: Place[],
@@ -287,14 +304,58 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
   // catch landmarks that are notable but thinly mapped in OSM.
   options.signal?.throwIfAborted();
   setStage(options.progress, 'discovering');
-  const [overpassOutcome, wikidataPlaces, nominatimPlaces] = await Promise.all([
-    searchOverpass(resolved, area, limit).then(
-      (result) => ({ ok: true as const, result }),
-      (error: unknown) => ({ ok: false as const, error }),
-    ),
-    discoverViaWikidata(resolved, area, limit).catch(() => [] as RawPlace[]),
-    discoverViaNominatim(keyword, area, limit).catch(() => [] as RawPlace[]),
-  ]);
+  const discoveryStarted = Date.now();
+  // Wikidata and Nominatim are asked for the bounding box, which takes in the
+  // neighbours of an irregular area; Overpass already kept to the boundary.
+  const inArea = (place: RawPlace) => isWithinArea(area, place);
+  const stopOverpass = new AbortController();
+  const stopWikidata = new AbortController();
+  const settled: { overpass?: Settled<OverpassSearchResult>; wikidata?: RawPlace[] } = {};
+  const overpassAnswer = searchOverpass(resolved, area, limit, stopOverpass.signal).then(
+    (result) => (settled.overpass = { ok: true, result }),
+    (error: unknown) => (settled.overpass = { ok: false, error }),
+  );
+  const wikidataAnswer = discoverViaWikidata(resolved, area, limit, stopWikidata.signal)
+    .catch(() => [] as RawPlace[])
+    .then((places) => (settled.wikidata = places));
+  const nominatimFound = await discoverViaNominatim(keyword, area, limit, resolved).catch(() => [] as RawPlace[]);
+  const nominatimPlaces = nominatimFound.filter(inArea);
+
+  // Overpass and Wikidata each get until the deadline. Past it, the search
+  // stops waiting as soon as any source has places: one source that never
+  // answers no longer holds up the rest (Overpass took 55-90 s, and Wikidata
+  // timed out after 45 s on an "all places" query). With nothing found yet,
+  // it waits on, since a slow source may be all there is.
+  const foundSomething = () =>
+    nominatimPlaces.length > 0
+    || (settled.wikidata ?? []).some(inArea)
+    || (settled.overpass?.ok === true && settled.overpass.result.places.length > 0);
+  await beforeDeadline(Promise.all([overpassAnswer, wikidataAnswer]), discoveryStarted + config.discoveryWaitMs);
+  while (!foundSomething()) {
+    const pending = [
+      ...(settled.overpass ? [] : [overpassAnswer]),
+      ...(settled.wikidata ? [] : [wikidataAnswer]),
+    ];
+    if (pending.length === 0) break;
+    await Promise.race(pending);
+  }
+  const waitSeconds = Math.round(config.discoveryWaitMs / 1000);
+  if (!settled.overpass) {
+    stopOverpass.abort(new OverpassError(`the OpenStreetMap server did not answer within ${waitSeconds} s`));
+  }
+  if (!settled.wikidata) {
+    stopWikidata.abort();
+    warnings.push(`Wikidata did not answer within ${waitSeconds} s, so the search went on without it.`);
+  }
+  const [overpassOutcome, wikidataFound] = await Promise.all([overpassAnswer, wikidataAnswer]);
+  const wikidataPlaces = wikidataFound.filter(inArea);
+  // Counted by id: Wikidata answers once per type a place has.
+  const outsideArea = new Set(
+    [...wikidataFound, ...nominatimFound].filter((place) => !isWithinArea(area, place)).map((place) => place.id),
+  ).size;
+  if (outsideArea > 0) {
+    warnings.push(`${outsideArea} place(s) from Wikidata/Nominatim lie outside ${area.city} and were left out.`);
+  }
 
   // OpenStreetMap not answering is not the same as the city having nothing.
   // With places from Wikidata or Nominatim the search carries on and says so;
@@ -304,7 +365,7 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
     options.signal?.throwIfAborted();
     if (wikidataPlaces.length + nominatimPlaces.length === 0) throw overpassOutcome.error;
     const reason = overpassOutcome.error instanceof Error ? overpassOutcome.error.message : String(overpassOutcome.error);
-    warnings.push(`OpenStreetMap did not answer, so these places come from Wikidata and Nominatim only. (${reason})`);
+    warnings.push(`OpenStreetMap's Overpass server did not answer, so places came from Nominatim (the same OpenStreetMap data, searched by tag) and Wikidata. (${reason})`);
   }
   if (area.clipped) {
     warnings.push(`${area.city}'s boundary is far larger than the city, so the search covered about 80 km round its centre.`);
@@ -328,9 +389,9 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
   let alreadyExported = found.length - rawPlaces.length;
 
   const extraFound = rawPlaces.length - overpassPlaces.length;
-  if (extraFound > 0) {
+  if (extraFound > 0 && overpassOutcome.ok) {
     warnings.push(
-      `${extraFound} additional place(s) came from Wikidata/Nominatim rather than OpenStreetMap.`,
+      `${extraFound} additional place(s) came from Wikidata/Nominatim rather than Overpass.`,
     );
   }
 
@@ -443,6 +504,8 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
       try {
         const found = await fetchImagesForPlaces(kept, {
           city: area.city,
+          // "Karachi", not the geocoder's "Karachi Division": photo searches need every word.
+          searchCity: city,
           country: area.country,
           countryCode: area.countryCode,
           perPlace: config.imagesPerPlace,

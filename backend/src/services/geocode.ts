@@ -1,5 +1,6 @@
 import { config } from '../config.js';
 import { fetchJson, HttpError, qs } from '../lib/http.js';
+import { countryMatches, isCountryName } from '../lib/countries.js';
 import { cleanText } from '../lib/sanitize.js';
 import type { GeoArea, OsmType } from '../types.js';
 
@@ -14,7 +15,13 @@ interface NominatimResult {
   boundingbox: [string, string, string, string];
   addresstype?: string;
   type?: string;
+  /** What kind of thing it is: "place", "boundary", "tourism", "amenity"... (jsonv2). */
+  category?: string;
+  /** The same, as the older formats and Photon (fromPhoton) give it. */
   class?: string;
+  name?: string;
+  /** 8 a metropolis or province, 16 a city or ward, 30 a building or shop. */
+  place_rank?: number;
   address?: Record<string, string>;
   geojson?: { type?: string; coordinates?: unknown };
 }
@@ -178,7 +185,11 @@ function toGeoArea(result: NominatimResult, city: string, country: string): GeoA
  * possible) an Overpass area id. Tries the structured Nominatim query first,
  * then a free-form one.
  */
-export async function geocodeCity(city: string, country: string): Promise<GeoArea> {
+export async function geocodeCity(typedCity: string, typedCountry: string): Promise<GeoArea> {
+  // Typed the wrong way round ("Japan", "Tokyo"): looked up the right way.
+  const swapped = isCountryName(typedCity) && !isCountryName(typedCountry);
+  const city = swapped ? typedCountry : typedCity;
+  const country = swapped ? typedCity : typedCountry;
   const key = `${city.trim()}|${country.trim()}`.toLowerCase();
   const known = located.get(key);
   if (known) return known;
@@ -187,9 +198,12 @@ export async function geocodeCity(city: string, country: string): Promise<GeoAre
   // The outline, simplified to about 100 m: a few kilobytes for Karachi.
   const common = { format: 'jsonv2', limit: 5, addressdetails: 1, polygon_geojson: 1, polygon_threshold: 0.001 };
 
-  const attempts: string[] = [
-    `${base}?${qs({ ...common, city, country })}`,
-    `${base}?${qs({ ...common, q: `${city}, ${country}` })}`,
+  // Asked by city and country, Nominatim keeps to the country (in any
+  // language: "España"). Asked in free text it takes a match anywhere, so
+  // what it gives must be in the country typed.
+  const attempts: Array<{ url: string; checkCountry: boolean }> = [
+    { url: `${base}?${qs({ ...common, city, country })}`, checkCountry: false },
+    { url: `${base}?${qs({ ...common, q: `${city}, ${country}` })}`, checkCountry: true },
   ];
 
   const errors: string[] = [];
@@ -198,14 +212,16 @@ export async function geocodeCity(city: string, country: string): Promise<GeoAre
     return area;
   };
 
-  for (const url of nominatimRefusing() ? [] : attempts) {
+  for (const { url, checkCountry } of nominatimRefusing() ? [] : attempts) {
     try {
       const results = await fetchJson<NominatimResult[]>(url, { timeoutMs: 20_000, retries: 1 });
-      if (!Array.isArray(results) || results.length === 0) continue;
+      if (!Array.isArray(results)) continue;
+      const usable = results.filter((result) => isSearchableArea(result) && (!checkCountry || inCountry(result, country)));
+      if (usable.length === 0) continue;
 
-      // Prefer administrative boundaries (relations) over stray POIs that
-      // happen to share the city's name.
-      const ranked = [...results].sort((a, b) => rank(b) - rank(a));
+      // Prefer administrative boundaries (relations) over places known
+      // only as a point.
+      const ranked = usable.sort((a, b) => rank(b) - rank(a));
       return remember(toGeoArea(ranked[0]!, city, country));
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error));
@@ -232,8 +248,35 @@ export async function geocodeCity(city: string, country: string): Promise<GeoAre
   }
   throw new GeocodeError(
     `Could not locate "${city}, ${country}". Check the spelling, or try the English name.` +
+      (await didYouMean(city)) +
       (errors.length ? ` (${errors.join('; ')})` : ''),
   );
+}
+
+/**
+ * " Did you mean "Tokyo, Japan"?" when a city of that name exists in some
+ * other country, else nothing. Asked only once a lookup has failed.
+ */
+async function didYouMean(city: string): Promise<string> {
+  if (nominatimRefusing()) return '';
+  try {
+    const url = `${config.nominatimUrl}/search?${qs({ format: 'jsonv2', limit: 5, addressdetails: 1, q: city })}`;
+    const results = await fetchJson<NominatimResult[]>(url, { timeoutMs: 15_000, retries: 0 });
+    // A city or bigger: not the village or district that happens to match,
+    // nor a whole country ("Did you mean Estonia, Estonia?").
+    const found = (Array.isArray(results) ? results : []).find((result) =>
+      isSearchableArea(result) &&
+      (result.place_rank ?? 99) <= 16 &&
+      (result.place_rank ?? 0) > 4 &&
+      result.addresstype !== 'country' &&
+      result.address?.country);
+    if (!found) return '';
+    const name = cleanText(found.name || found.address?.city || city, 120);
+    return ` Did you mean "${name}, ${cleanText(found.address!.country!, 120)}"?`;
+  } catch (error) {
+    noteNominatimError(error);
+    return '';
+  }
 }
 
 /**
@@ -315,6 +358,7 @@ export function fromPhoton(feature: PhotonFeature): NominatimResult | undefined 
     type: props.osm_key === 'boundary' ? 'administrative' : props.osm_value,
     address: {
       ...(props.name ? { city: props.name } : {}),
+      ...(props.state ? { state: props.state } : {}),
       ...(props.country ? { country: props.country } : {}),
       ...(props.countrycode ? { country_code: props.countrycode.toLowerCase() } : {}),
     },
@@ -324,21 +368,48 @@ export function fromPhoton(feature: PhotonFeature): NominatimResult | undefined 
 async function geocodeViaPhoton(city: string, country: string): Promise<GeoArea | undefined> {
   const url = `${config.photonUrl}/api/?${qs({ q: `${city}, ${country}`, limit: 5, lang: 'en' })}`;
   const payload = await fetchJson<{ features?: PhotonFeature[] }>(url, { timeoutMs: 20_000, retries: 1 });
-  const wanted = country.trim().toLowerCase();
-  const inCountry = (result: NominatimResult) => !wanted || (result.address?.country ?? '').toLowerCase() === wanted;
-  const results = (payload.features ?? []).map(fromPhoton).filter((result): result is NominatimResult => !!result);
-  // In the country asked for, then as Nominatim's answers are ranked.
-  const ranked = results.sort((a, b) => Number(inCountry(b)) - Number(inCountry(a)) || rank(b) - rank(a));
+  // Photon matches loosely ("asdf" finds a playground): only a city or area
+  // in the country asked for will do.
+  const results = (payload.features ?? [])
+    .map(fromPhoton)
+    .filter((result): result is NominatimResult => !!result && isSearchableArea(result) && inCountry(result, country));
+  const ranked = results.sort((a, b) => rank(b) - rank(a));
   return ranked[0] ? toGeoArea(ranked[0], city, country) : undefined;
 }
 
 /** Test seam. */
 export const __testing = { toGeoArea };
 
+/** Places too small to search in, though they are places. */
+const TOO_SMALL_PLACES = new Set(['house', 'farm', 'isolated_dwelling', 'square', 'plot', 'allotments', 'locality', 'city_block']);
+const SEARCHABLE_BOUNDARIES = new Set(['administrative', 'census', 'political', 'national_park', 'protected_area']);
+
+/**
+ * Whether a search can run in it: a settlement or an area with a boundary,
+ * not a museum, restaurant or street that shares the name. "Tokyo, France"
+ * had searched the Palais de Tokyo, and "Karachi, India" a housing estate in
+ * Mumbai (5 December 2026).
+ */
+export function isSearchableArea(result: NominatimResult): boolean {
+  const kind = result.category ?? result.class;
+  if (kind === 'boundary') return SEARCHABLE_BOUNDARIES.has(result.type ?? '');
+  if (kind === 'place') return !TOO_SMALL_PLACES.has(result.type ?? '');
+  return false;
+}
+
+function inCountry(result: NominatimResult, country: string): boolean {
+  return countryMatches(country, {
+    countryCode: result.address?.country_code,
+    country: result.address?.country,
+    state: result.address?.state,
+  });
+}
+
 function rank(result: NominatimResult): number {
   let score = 0;
   if (result.osm_type === 'relation') score += 10;
-  if (result.class === 'boundary' || result.class === 'place') score += 5;
+  const kind = result.category ?? result.class;
+  if (kind === 'boundary' || kind === 'place') score += 5;
   if (['city', 'town', 'administrative', 'municipality'].includes(result.type ?? '')) score += 5;
   return score;
 }

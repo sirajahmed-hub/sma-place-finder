@@ -114,6 +114,23 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
         timeoutMs: 10_000,
       })
         .then(async (response) => {
+          // The app no longer has this batch: it was closed, restarted or the
+          // computer went off. On 5 December 2026 a batch cut off by a power
+          // loss the day before still showed as running, with "Lost
+          // connection to the server".
+          if (response.status === 404) {
+            setJob((current) =>
+              current && current.id === job.id
+                ? { ...current, status: 'failed', finishedAt: new Date().toISOString() }
+                : current,
+            );
+            setPollFailures(0);
+            setError(
+              'This batch stopped: the app was closed or restarted, or the computer went off, while it ran. ' +
+                'Start it again with the same sheet and folder. The places it already saved are skipped.',
+            );
+            return;
+          }
           if (!response.ok) throw new Error(`${response.status}`);
           const payload = (await response.json()) as { job: BatchJob };
           if (payload.job) {

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Router } from 'express';
@@ -223,7 +224,11 @@ downloadRouter.post('/download', downloadLimiter, async (req, res, next) => {
 
       // The operator named a folder, so the places go into it directly. Zipping
       // them first only wrote every byte twice and left them to unpack it.
-      const written = await writePlacesFolder(savePath, { ...resolved, options }, { saveKey: parsed.data.saveKey });
+      // A page loaded before saves carried a key (5 December 2026) sends
+      // none: its save gets a folder of its own too, never one another
+      // search saved.
+      const saveKey = parsed.data.saveKey ?? randomUUID();
+      const written = await writePlacesFolder(savePath, { ...resolved, options }, { saveKey });
 
       res.json({
         saved: true,

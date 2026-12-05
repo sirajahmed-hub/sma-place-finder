@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Image from 'next/image';
 import BatchPanel from '@/components/BatchPanel';
 import MapView from '@/components/MapView';
+import PlaceCard from '@/components/PlaceCard';
 import ResultsPanel from '@/components/ResultsPanel';
 import SearchForm, { type SearchFormValues } from '@/components/SearchForm';
 import HeroSearch from '@/components/HeroSearch';
@@ -13,8 +14,8 @@ import { formatDuration, shortPath } from '@/lib/format';
 import type { Place, SearchResult } from '@/lib/types';
 
 const DEFAULT_VALUES: SearchFormValues = {
-  // Every kind of place by default; the user narrows it if they want to.
-  keyword: 'all',
+  // Blank: the user types what to find or picks it.
+  keyword: '',
   city: '',
   country: '',
   // 0 means "no limit" — the server returns everything it finds.
@@ -29,6 +30,8 @@ export default function PlaceFinder() {
   const [mode, setMode] = useState<'single' | 'batch'>('single');
   const engine = 'osm';
   const [result, setResult] = useState<SearchResult | null>(null);
+  /** This run of the search, so its saves share one folder and no other run's (see DownloadRequest). */
+  const [saveKey, setSaveKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ tone: 'info' | 'error'; message: string } | null>(null);
@@ -38,6 +41,8 @@ export default function PlaceFinder() {
   const [downloadingPlaceId, setDownloadingPlaceId] = useState<string | null>(null);
 
   const [progress, setProgress] = useState<SearchProgress | null>(null);
+  /** Places shown while the search goes on; the finished result replaces them. */
+  const [livePlaces, setLivePlaces] = useState<Place[]>([]);
   const [startedAt, setStartedAt] = useState(0);
   const [formValues, setFormValues] = useState<SearchFormValues>(DEFAULT_VALUES);
   /** How long the last full save took, shown beside the search time. */
@@ -72,6 +77,7 @@ export default function PlaceFinder() {
     setError(null);
     setSelectedId(null);
     setProgress(null);
+    setLivePlaces([]);
     setStartedAt(Date.now());
     setFormValues(values);
     try {
@@ -79,8 +85,10 @@ export default function PlaceFinder() {
         { ...values, source: engine },
         controller.signal,
         setProgress,
+        setLivePlaces,
       );
       setResult(response);
+      setSaveKey(newSaveKey());
       if (response.places.length === 0) {
         setToast({
           tone: 'info',
@@ -93,6 +101,8 @@ export default function PlaceFinder() {
       if (caught instanceof NetworkError) {
         if (caught.kind === 'no-internet') {
           message = 'No internet connection. Please check your network and try again.';
+        } else if (caught.kind === 'app-stopped') {
+          message = caught.message;
         } else if (caught.kind === 'timeout') {
           message = 'Search timed out. The server may be overloaded — try a smaller area or fewer results.';
         } else {
@@ -108,6 +118,7 @@ export default function PlaceFinder() {
         searchAbort.current = null;
         setLoading(false);
         setProgress(null);
+        setLivePlaces([]);
       }
     }
   }, []);
@@ -116,6 +127,7 @@ export default function PlaceFinder() {
     searchAbort.current?.abort();
     searchAbort.current = null;
     setLoading(false);
+    setLivePlaces([]);
   }, []);
 
   const handleSelect = useCallback((place: Place | null) => {
@@ -164,6 +176,7 @@ export default function PlaceFinder() {
             searchId: result.searchId,
             placeIds,
             savePath,
+            saveKey: saveKey ?? undefined,
           },
           `${result.query.keyword}-${result.area.city}.zip`,
           controller.signal,
@@ -188,7 +201,7 @@ export default function PlaceFinder() {
         setDownloadingAll(false);
       }
     },
-    [result, formValues.downloadPath],
+    [result, saveKey, formValues.downloadPath],
   );
 
   const handleDownloadAll = useCallback(() => void runDownload(undefined, null), [runDownload]);
@@ -283,18 +296,6 @@ export default function PlaceFinder() {
           onSearch={handleSearch}
           onCancel={handleCancelSearch}
           onBatch={() => setMode('batch')}
-          onAddSuggestion={(keyword, city, country) => {
-            setFormValues((prev) => ({
-              ...prev,
-              keyword,
-              city,
-              country,
-            }));
-            setToast({
-              tone: 'info',
-              message: `Ready to search for "${keyword}" in ${city}, ${country}. Hit Search!`,
-            });
-          }}
         />
       ) : (
       <div className="relative flex min-h-0 flex-1 flex-col lg:block">
@@ -349,6 +350,34 @@ export default function PlaceFinder() {
                   onCancel={handleCancelSearch}
                 />
               </div>
+            )}
+
+            {/* Places as they are found, while the search checks the rest. */}
+            {loading && livePlaces.length > 0 && (
+              <section aria-label="Places found so far" className="flex flex-col">
+                <div className="px-1 pb-1">
+                  <h2 className="text-[21px] font-semibold tracking-tight text-mist-50">
+                    <span className="tabular-nums">{livePlaces.length}</span>{' '}
+                    <span className="text-mist-400">{livePlaces.length === 1 ? 'place' : 'places'} found so far</span>
+                  </h2>
+                  <p className="text-[17px] text-mist-500">
+                    The search is still checking the rest. Saving starts when it has finished.
+                  </p>
+                </div>
+                <div className="mt-1.5 flex flex-col gap-2.5 pb-4">
+                  {livePlaces.map((place, index) => (
+                    <PlaceCard
+                      key={place.id}
+                      place={place}
+                      index={index}
+                      selected={selectedId === place.id}
+                      city={formValues.city}
+                      downloading={false}
+                      onSelect={handleSelect}
+                    />
+                  ))}
+                </div>
+              </section>
             )}
 
             {!loading && error && (
@@ -418,6 +447,10 @@ export default function PlaceFinder() {
   );
 
   return content;
+}
+
+function newSaveKey(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `k${Date.now()}${Math.floor(Math.random() * 1e9)}`;
 }
 
 /** The search that produced the results on screen, in one line, with a way back into the form. */

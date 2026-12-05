@@ -20,11 +20,26 @@ import type { RawPlace } from '../types.js';
 
 const WIKIDATA_API = 'https://www.wikidata.org/w/api.php';
 
+/**
+ * Answers already had, null for an item with no usable English label: a search
+ * names the places it checks ahead of time, then names them again.
+ */
+const labelCache = new Map<string, string | null>();
+const LABEL_CACHE_MAX = 50_000;
+
 async function englishLabelsFromWikidata(qids: string[]): Promise<Map<string, string>> {
   const labels = new Map<string, string>();
   if (qids.length === 0) return labels;
 
-  for (const batch of chunk([...new Set(qids)], 45)) {
+  const unknown: string[] = [];
+  for (const qid of new Set(qids)) {
+    const cached = labelCache.get(qid);
+    if (cached === undefined) unknown.push(qid);
+    else if (cached !== null) labels.set(qid, cached);
+  }
+  if (labelCache.size > LABEL_CACHE_MAX) labelCache.clear();
+
+  for (const batch of chunk(unknown, 45)) {
     const url = `${WIKIDATA_API}?${qs({
       action: 'wbgetentities',
       format: 'json',
@@ -42,12 +57,15 @@ async function englishLabelsFromWikidata(qids: string[]): Promise<Map<string, st
         }>;
       }>(url, { timeoutMs: 25_000, retries: 1 });
 
-      for (const [qid, entity] of Object.entries(payload.entities ?? {})) {
-        const label = entity.labels?.en?.value
-          ?? entity.aliases?.en?.find((alias) => alias.value)?.value;
+      for (const qid of batch) {
+        const entity = payload.entities?.[qid];
+        const label = entity?.labels?.en?.value
+          ?? entity?.aliases?.en?.find((alias) => alias.value)?.value;
         const cleaned = cleanText(label, 160);
         // A "label" that is itself CJK is no better than what we started with.
-        if (cleaned && !isMostlyNonLatin(cleaned)) labels.set(qid, cleaned);
+        const usable = cleaned && !isMostlyNonLatin(cleaned) ? cleaned : null;
+        if (usable) labels.set(qid, usable);
+        if (payload.entities) labelCache.set(qid, usable);
       }
     } catch {
       // Fall through to the LLM for this batch.

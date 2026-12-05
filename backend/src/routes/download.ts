@@ -82,6 +82,8 @@ const downloadBodySchema = z.union([
     /** Absolute folder on the server. When set, the places are written into
      *  it as plain folders and nothing is zipped or streamed back. */
     savePath: z.string().trim().max(500).optional(),
+    /** The search's own key, so its saves never write over another search's (archive.searchFolder). */
+    saveKey: z.string().regex(/^[A-Za-z0-9_-]{8,80}$/).optional(),
   }),
   // Fallback: the client sends the payload it already has.
   z.object({
@@ -95,6 +97,8 @@ const downloadBodySchema = z.union([
     /** Absolute folder on the server. When set, the places are written into
      *  it as plain folders and nothing is zipped or streamed back. */
     savePath: z.string().trim().max(500).optional(),
+    /** The search's own key, so its saves never write over another search's (archive.searchFolder). */
+    saveKey: z.string().regex(/^[A-Za-z0-9_-]{8,80}$/).optional(),
   }),
 ]);
 
@@ -219,7 +223,7 @@ downloadRouter.post('/download', downloadLimiter, async (req, res, next) => {
 
       // The operator named a folder, so the places go into it directly. Zipping
       // them first only wrote every byte twice and left them to unpack it.
-      const written = await writePlacesFolder(savePath, { ...resolved, options });
+      const written = await writePlacesFolder(savePath, { ...resolved, options }, { saveKey: parsed.data.saveKey });
 
       res.json({
         saved: true,

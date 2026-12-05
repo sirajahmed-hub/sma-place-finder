@@ -1,7 +1,9 @@
 import { config } from '../config.js';
 import { mapLimitSettled, chunk } from '../lib/concurrency.js';
+import { cancelSignal, isCancellation } from '../lib/cancel.js';
 import { fetchJson, HttpError, qs } from '../lib/http.js';
-import { describesPlace, FILLER_WORDS, wordsOf } from '../lib/nameMatch.js';
+import { describesPlace, FILLER_WORDS, isVagueName, wordsOf } from '../lib/nameMatch.js';
+import { distanceMeters } from './overpass.js';
 import { tourismImagesForPlace } from './tourismImages.js';
 import { cleanText } from '../lib/sanitize.js';
 import { commonsGeoSearch, europeanaSearch, braveImageSearch, flickrGeoSearch } from './imageSources.js';
@@ -25,6 +27,24 @@ let workingCommonsHost: string | null = null;
  * confirmed failure the doomed hosts are skipped for a while.
  */
 let commonsActionApiDownUntil = 0;
+/**
+ * Aborted when Commons is found unreachable. A lookup chooses its hosts
+ * before it waits its turn in the one-at-a-time API queue, so a dozen were
+ * already queued for the blocked host when the first one failed, and each
+ * then failed on its own: on 4 December 2026, 43 requests and 77 s of a Paris
+ * search. Queued requests carry this signal and give up at once instead.
+ */
+let commonsDown = new AbortController();
+
+function markCommonsDown(): void {
+  commonsActionApiDownUntil = Date.now() + COMMONS_RETRY_AFTER_MS;
+  commonsDown.abort(new Error('commons.wikimedia.org is unreachable'));
+}
+
+function commonsQueueSignal(): AbortSignal {
+  if (commonsDown.signal.aborted && Date.now() >= commonsActionApiDownUntil) commonsDown = new AbortController();
+  return commonsDown.signal;
+}
 const COMMONS_RETRY_AFTER_MS = 5 * 60_000;
 
 /** Whether the API gateway fallback is also failing. */
@@ -78,6 +98,7 @@ async function commonsApi<T>(
       const payload = await fetchJson<T>(`https://${host}/w/api.php?${qs(params)}`, {
         timeoutMs: 25_000,
         retries: 1,
+        ...(isCommons ? { signal: commonsQueueSignal() } : {}),
       });
       // Only a real Commons host is worth remembering: Wikipedia answering an
       // imageinfo lookup does not make it a Commons mirror.
@@ -87,6 +108,8 @@ async function commonsApi<T>(
       }
       return payload;
     } catch (error) {
+      // The search ran out of time: nothing is learnt about the host.
+      if (cancelSignal()?.aborted || (isCancellation(error) && !commonsDown.signal.aborted)) throw error;
       if (isCommons) {
         commonsTried = true;
         // A connection that never got an answer means the host is blocked.
@@ -95,16 +118,14 @@ async function commonsApi<T>(
         // turn in the one-at-a-time API queue on the blocked host first --
         // 34 times, about 19 seconds, in a 12-place search.
         if (!(error instanceof HttpError)) commonsUnreachable += 1;
-        if (commonsUnreachable > 0 && commonsUnreachable === commonsInPlay) {
-          commonsActionApiDownUntil = Date.now() + COMMONS_RETRY_AFTER_MS;
-        }
+        if (commonsUnreachable > 0 && commonsUnreachable === commonsInPlay) markCommonsDown();
       }
       // Try the next host.
     }
   }
 
   // Only a Commons host failing says anything about Commons being blocked.
-  if (commonsTried) commonsActionApiDownUntil = Date.now() + COMMONS_RETRY_AFTER_MS;
+  if (commonsTried) markCommonsDown();
   return null;
 }
 
@@ -257,6 +278,37 @@ export function deriveCommonsThumb(url: string, width: number): string | undefin
 }
 
 /**
+ * The address an export downloads a photo from: Wikimedia's own scaled copy
+ * when the photo is wider than `maxWidth`, so a slow line is not spent on
+ * pixels nobody asked for. Unchanged for narrower photos, for photos hosted
+ * anywhere but Wikimedia, for kinds Wikimedia does not scale to a plain copy
+ * (TIFF, PDF, SVG), when the width is unknown, and when maxWidth is 0.
+ */
+export function exportPhotoUrl(image: { downloadUrl: string; width?: number }, maxWidth: number): string {
+  const { downloadUrl, width } = image;
+  if (!(maxWidth > 0) || !width || width <= maxWidth) return downloadUrl;
+  // Wikimedia only keeps copies at its standard widths; one as wide as the
+  // original saves nothing.
+  if (standardThumbWidth(maxWidth) >= width) return downloadUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(downloadUrl);
+  } catch {
+    return downloadUrl;
+  }
+  // Half of a Tokyo search's photos came from thumb.wikimedia.org, the rest
+  // from upload.wikimedia.org; upload serves the scaled copies of both.
+  if (parsed.hostname !== 'upload.wikimedia.org' && parsed.hostname !== 'thumb.wikimedia.org') return downloadUrl;
+  // The address may already be a scaled copy (3840 px for very large
+  // originals); its original is the path without /thumb/ and the size suffix.
+  const original = parsed.pathname.replace(
+    /^\/wikipedia\/([a-z-]+)\/thumb\/([0-9a-f]\/[0-9a-f]{2}\/[^/]+)\/\d+px-[^/]+$/i,
+    '/wikipedia/$1/$2',
+  );
+  return deriveCommonsThumb(`https://upload.wikimedia.org${original}`, maxWidth) ?? downloadUrl;
+}
+
+/**
  * The rendition to hand out for an image of this width: a scaled copy when the
  * original is bigger than we ever need, the original otherwise. A no-op for
  * images hosted anywhere but Wikimedia.
@@ -268,6 +320,44 @@ function scaledOrOriginal(url: string, width: number | undefined): string {
 
 /** Sources not tied to the place by an explicit link: their photos must name it. */
 const UNLINKED_SOURCES = new Set<PlaceImage['source']>(['commons-geo', 'commons', 'openverse', 'flickr', 'europeana']);
+
+/** Found by name alone, anywhere: their photos must name the place word for word. */
+const FREE_TEXT_SOURCES = new Set<PlaceImage['source']>(['commons', 'openverse']);
+
+/**
+ * A photo found by name that says it was taken farther than this from the
+ * place shows somewhere else that shares the name: the Tokyo icebreaker Sōya
+ * took sunsets at Cape Sōya, 1,000 km north. Generous, since a landmark is
+ * often photographed from across a river or a park.
+ */
+const FREE_TEXT_MAX_KM = 5;
+
+/** Where a Commons photo was taken, when its page says. */
+function takenAt(info: CommonsImageInfo): PlaceImage['takenAt'] {
+  const lat = Number.parseFloat(stripHtml(info.extmetadata?.GPSLatitude?.value));
+  const lon = Number.parseFloat(stripHtml(info.extmetadata?.GPSLongitude?.value));
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return undefined;
+  return { lat, lon };
+}
+
+/**
+ * Whether a photo from a lookup may stand for this place. Photos linked to it
+ * (Wikidata, its category) always may. Photos found nearby must name it.
+ * Photos found by name anywhere must name it word for word, and must not say
+ * they were taken more than FREE_TEXT_MAX_KM away.
+ */
+export function photoFitsPlace(
+  image: Pick<PlaceImage, 'source' | 'title' | 'about' | 'takenAt'>,
+  place: { lat: number; lon: number },
+  names: string[],
+  city?: string,
+): boolean {
+  if (!UNLINKED_SOURCES.has(image.source)) return true;
+  const text = image.about ?? image.title ?? '';
+  if (!FREE_TEXT_SOURCES.has(image.source)) return describesPlace(text, names, city);
+  if (image.takenAt && distanceMeters(image.takenAt, place) > FREE_TEXT_MAX_KM * 1000) return false;
+  return describesPlace(text, names, city, { exact: true });
+}
 
 /** The map's names for a place, in every language that tends to appear in photo titles. */
 const NAME_TAGS = ['name', 'name:en', 'name:zh', 'name:zh-Hans', 'name:zh-Hant', 'name:ja', 'name:ko', 'official_name', 'alt_name', 'int_name'];
@@ -303,6 +393,7 @@ function toPlaceImage(info: CommonsImageInfo, source: PlaceImage['source'], titl
       stripHtml(info.extmetadata?.ImageDescription?.value),
       stripHtml(info.extmetadata?.Categories?.value),
     ].filter(Boolean).join(' | ').slice(0, 1500) || undefined,
+    takenAt: takenAt(info),
   };
 }
 
@@ -351,7 +442,9 @@ export async function commonsFilesViaGateway(
   if (titles.length === 0) return [];
   commonsGatewayUsed = true;
 
-  const infos = await commonsImageInfo(titles);
+  // A place's own category needs no description check, so its files are not
+  // described during the search (see commonsImageInfo).
+  const infos = await commonsImageInfo(titles, { describe: source !== 'commons-category' });
   const images: PlaceImage[] = [];
   for (const title of titles) {
     const image = infos.get(title);
@@ -392,34 +485,242 @@ export function nameQueryTerms(name: string, city: string): string {
     .join(' ');
 }
 
-async function commonsImageInfo(titles: string[]): Promise<Map<string, PlaceImage>> {
-  const output = new Map<string, PlaceImage>();
-  if (titles.length === 0) return output;
+/**
+ * The metadata fields toPlaceImage reads. Asking for these alone cut a
+ * 40-photo answer from 123 KB to 95 KB, which counts on a 1.7 MB/s line.
+ */
+export const EXTMETADATA_FIELDS = 'Artist|Credit|LicenseShortName|ObjectName|ImageDescription|Categories|GPSLatitude|GPSLongitude';
 
-  for (const batch of chunk(titles, 40)) {
+/**
+ * Photo details already fetched, by File: title; a null image for a file that
+ * is not a usable one. One place's category, position and name searches turn
+ * up many of the same files, and a file's description costs about 0.1 s of
+ * the one-at-a-time Wikimedia API queue the first time it is asked for.
+ * `described`: its description (licence, author, what it shows) was fetched
+ * too, not only its size and addresses.
+ */
+const imageInfoCache = new Map<string, { image: PlaceImage | null; described: boolean }>();
+const IMAGE_INFO_CACHE_MAX = 20_000;
+
+function rememberImageInfo(title: string, image: PlaceImage | null, described: boolean): void {
+  if (imageInfoCache.size >= IMAGE_INFO_CACHE_MAX) {
+    const oldest = imageInfoCache.keys().next().value;
+    if (oldest !== undefined) imageInfoCache.delete(oldest);
+  }
+  imageInfoCache.set(title, { image, described });
+}
+
+/** Whether a file of this size and type can be used at all, when only HD photos can. */
+function usableSize(size: Pick<CommonsImageInfo, 'width' | 'height' | 'mime'>): boolean {
+  if (size.mime && !ALLOWED_MIME.has(size.mime)) return false;
+  return !config.requireImages || isHdImage(size);
+}
+
+/** Width, height and type of each file: about a third of the cost of its full details. */
+async function commonsImageSizes(titles: string[]): Promise<Map<string, Pick<CommonsImageInfo, 'width' | 'height' | 'mime'>> | null> {
+  const output = new Map<string, Pick<CommonsImageInfo, 'width' | 'height' | 'mime'>>();
+  for (const batch of chunk(titles, 50)) {
     const payload = await commonsApi<MediaWikiQueryResponse>(
       {
         action: 'query',
         format: 'json',
         formatversion: 1,
         prop: 'imageinfo',
-        iiprop: 'url|size|mime|extmetadata',
-        iiurlwidth: SERVE_WIDTH,
+        iiprop: 'size|mime',
         titles: batch.join('|'),
         origin: '*',
       },
       { imageInfoOnly: true },
     );
-
-    for (const page of Object.values(payload?.query?.pages ?? {})) {
+    if (payload === null) return null;
+    for (const page of Object.values(payload.query?.pages ?? {})) {
       const info = page.imageinfo?.[0];
-      if (!info || !page.title) continue;
-      const image = toPlaceImage(info, 'commons', page.title);
-      if (image) output.set(page.title, image);
+      if (info && page.title) output.set(page.title, info);
     }
   }
-
   return output;
+}
+
+/**
+ * Details of each file: size and addresses, and with `describe` also licence,
+ * author and what it shows.
+ *
+ * The description is the expensive part, about 0.1 s of the one-at-a-time
+ * Wikimedia queue per file the first time: in a Tokyo search on 4 December
+ * 2026 it took 106 s of the 162 s spent on photos. So it is fetched only when
+ * it decides something, and only for a file that could be used:
+ *
+ * - `describe: false`, for files linked to the place (its Wikidata photo, its
+ *   own category): nothing in the description is checked, so only sizes and
+ *   addresses are fetched. The licence and author, which only the saved
+ *   files need, are fetched while saving (fillPhotoCredits).
+ * - `describe: true` (the default), for files found by position or name,
+ *   which are kept only if their description names the place: sizes come
+ *   first, and only the files big enough to use are described.
+ */
+/** Unknown files from which a lookup asks their sizes before describing them. */
+const SIZE_FIRST_FROM = 5;
+
+async function commonsImageInfo(
+  titles: string[],
+  { describe = true }: { describe?: boolean } = {},
+): Promise<Map<string, PlaceImage>> {
+  const output = new Map<string, PlaceImage>();
+  if (titles.length === 0) return output;
+
+  const unknown: string[] = [];
+  for (const title of new Set(titles)) {
+    const cached = imageInfoCache.get(title);
+    if (cached === undefined || (describe && cached.image && !cached.described)) unknown.push(title);
+    // A copy: callers relabel and strip the photos they are given.
+    else if (cached.image) output.set(title, { ...cached.image });
+  }
+  if (unknown.length === 0) return output;
+
+  const fetchInfo = async (batchTitles: string[], withDescription: boolean) => {
+    for (const batch of chunk(batchTitles, withDescription ? 40 : 50)) {
+      const payload = await commonsApi<MediaWikiQueryResponse>(
+        {
+          action: 'query',
+          format: 'json',
+          formatversion: 1,
+          prop: 'imageinfo',
+          iiprop: withDescription ? 'url|size|mime|extmetadata' : 'url|size|mime',
+          iiextmetadatafilter: withDescription ? EXTMETADATA_FIELDS : undefined,
+          iiurlwidth: SERVE_WIDTH,
+          titles: batch.join('|'),
+          origin: '*',
+        },
+        { imageInfoOnly: true },
+      );
+      if (payload === null) continue;
+
+      for (const page of Object.values(payload.query?.pages ?? {})) {
+        if (!page.title) continue;
+        const info = page.imageinfo?.[0];
+        const image = info && usableSize(info) ? toPlaceImage(info, 'commons', page.title) : null;
+        rememberImageInfo(page.title, image, withDescription);
+        if (image) output.set(page.title, { ...image });
+      }
+    }
+  };
+
+  if (!describe) {
+    await fetchInfo(unknown, false);
+    return output;
+  }
+
+  // Sizing first is one more request in a queue that runs one at a time; it
+  // pays only when enough files could turn out too small to be described.
+  let toDescribe = unknown;
+  const sizes = unknown.length >= SIZE_FIRST_FROM ? await commonsImageSizes(unknown) : null;
+  if (sizes) {
+    toDescribe = [];
+    for (const title of unknown) {
+      const size = sizes.get(title);
+      if (size === undefined) continue;
+      if (usableSize(size)) toDescribe.push(title);
+      else rememberImageInfo(title, null, true);
+    }
+  }
+  await fetchInfo(toDescribe, true);
+  return output;
+}
+
+/** Photos that are Wikimedia files, whose author and licence their file page gives. */
+const WIKIMEDIA_FILE_SOURCES = new Set<PlaceImage['source']>([
+  'wikidata', 'wikipedia-article', 'commons', 'commons-category', 'commons-geo',
+]);
+
+/** Files credited per request while saving. */
+const CREDIT_BATCH = 40;
+
+/** The file's own title, from its page address (the shown title may be cut short). */
+export function commonsFileTitle(image: Pick<PlaceImage, 'sourcePage' | 'title'>): string | undefined {
+  const match = image.sourcePage ? /\/wiki\/(File:[^?#]+)/.exec(image.sourcePage) : null;
+  if (match) {
+    try {
+      return decodeURIComponent(match[1]!).replace(/_/g, ' ');
+    } catch {
+      // A malformed address: fall back to the title.
+    }
+  }
+  return image.title ? `File:${image.title}` : undefined;
+}
+
+/** A Wikimedia photo the search took without its author and licence. */
+export function needsCredit(image: PlaceImage): boolean {
+  return WIKIMEDIA_FILE_SOURCES.has(image.source) && !image.credit && !image.license;
+}
+
+/**
+ * Fills in the author and licence of photos the search took without them
+ * (see commonsImageInfo), for the captions of the saved files. Works through
+ * the lists in order, whole lists a batch at a time, so the first places to
+ * be saved are credited first; each promise settles once its list is done,
+ * or could not be. A photo whose credit cannot be fetched is saved without
+ * one, as before.
+ */
+export function fillPhotoCredits(lists: PlaceImage[][]): Array<Promise<void>> {
+  const settle: Array<() => void> = [];
+  const done = lists.map(() => new Promise<void>((resolve) => settle.push(resolve)));
+
+  void (async () => {
+    let from = 0;
+    while (from < lists.length) {
+      // Whole lists, about CREDIT_BATCH files at a time.
+      const byTitle = new Map<string, PlaceImage[]>();
+      let to = from;
+      while (to < lists.length) {
+        const wanted = lists[to]!.filter(needsCredit);
+        const fresh = new Set(wanted.map(commonsFileTitle).filter((title): title is string => Boolean(title) && !byTitle.has(title!)));
+        if (byTitle.size > 0 && byTitle.size + fresh.size > CREDIT_BATCH) break;
+        for (const image of wanted) {
+          const title = commonsFileTitle(image);
+          if (title) byTitle.set(title, [...(byTitle.get(title) ?? []), image]);
+        }
+        to += 1;
+      }
+
+      for (const batch of chunk([...byTitle.keys()], CREDIT_BATCH)) {
+        const payload = await commonsApi<MediaWikiQueryResponse & {
+          query?: { normalized?: Array<{ from?: string; to?: string }> };
+        }>(
+          {
+            action: 'query',
+            format: 'json',
+            formatversion: 1,
+            prop: 'imageinfo',
+            iiprop: 'extmetadata',
+            iiextmetadatafilter: 'Artist|Credit|LicenseShortName',
+            titles: batch.join('|'),
+            origin: '*',
+          },
+          { imageInfoOnly: true },
+        );
+        if (payload === null) continue;
+        const asked = new Map((payload.query?.normalized ?? []).map((pair) => [pair.to ?? '', pair.from ?? '']));
+        for (const page of Object.values(payload.query?.pages ?? {})) {
+          const meta = page.imageinfo?.[0]?.extmetadata;
+          if (!page.title || !meta) continue;
+          const credit = stripHtml(meta.Artist?.value) || stripHtml(meta.Credit?.value) || undefined;
+          const license = stripHtml(meta.LicenseShortName?.value) || undefined;
+          for (const image of byTitle.get(page.title) ?? byTitle.get(asked.get(page.title) ?? '') ?? []) {
+            image.credit ??= credit;
+            image.license ??= license;
+          }
+        }
+      }
+
+      for (let index = from; index < to; index += 1) settle[index]!();
+      from = to;
+    }
+  })().catch(() => {
+    // Cancelled or failed: the rest are saved without credits.
+    for (const resolve of settle) resolve();
+  });
+
+  return done;
 }
 
 /** Resolve Wikidata Q-ids to their P18 "image" filenames, 50 at a time. */
@@ -516,7 +817,9 @@ async function commonsCategoryImages(category: string, limit: number): Promise<P
     gcmtype: 'file',
     gcmlimit: Math.min(limit * 3, 40),
     prop: 'imageinfo',
-    iiprop: 'url|size|mime|extmetadata',
+    // The place's own category: no description to check, and the licence and
+    // author are fetched while saving (fillPhotoCredits).
+    iiprop: 'url|size|mime',
     iiurlwidth: SERVE_WIDTH,
     origin: '*',
   });
@@ -577,7 +880,8 @@ async function wikipediaArticleImages(
 
     if (titles.length === 0) return [];
 
-    const byTitle = await commonsImageInfo(titles.slice(0, limit * 3));
+    // Shown in the place's own article: nothing to check in their descriptions.
+    const byTitle = await commonsImageInfo(titles.slice(0, limit * 3), { describe: false });
     return [...byTitle.values()].map((image) => ({ ...image, source: 'wikipedia-article' as const }));
   } catch {
     return [];
@@ -651,6 +955,7 @@ async function commonsSearch(query: string, limit: number): Promise<PlaceImage[]
     gsrlimit: Math.min(limit * 2, 12),
     prop: 'imageinfo',
     iiprop: 'url|size|mime|extmetadata',
+    iiextmetadatafilter: EXTMETADATA_FIELDS,
     iiurlwidth: SERVE_WIDTH,
     origin: '*',
   });
@@ -848,7 +1153,41 @@ export interface ImageLookupOptions {
   allowTextSearch?: boolean;
   /** ISO country code, for the country's official tourism site. */
   countryCode?: string;
+  /**
+   * Stop once this many places have a photo that counts (an HD one, when
+   * photos are required): the search's own limit of places, not a time limit.
+   */
+  enough?: number;
+  /** Filled with the id of every place whose lookup ran, so a caller can carry the rest over. */
+  lookedUp?: Set<string>;
+  /**
+   * Each place's photos as an earlier lookup in the same search found them,
+   * by photoLookupKey: a place found there is not asked about again, and
+   * every lookup that finishes here is added.
+   */
+  known?: Map<string, PlaceImage[]>;
+  /** After each group: its places that have a photo, with the photos they would show. */
+  onGroup?: (found: Array<{ place: RawPlace; images: PlaceImage[] }>) => void;
+  /** Asked before each group; true ends the lookup there (work done ahead that is no longer needed). */
+  stop?: () => boolean;
 }
+
+/** Places looked up together when a lookup may stop early. */
+const LOOKUP_GROUP_SIZE = 24;
+
+/** Everything a place's photo lookup reads from the place, besides the search's own city. */
+const PHOTO_KEY_TAGS = ['wikidata', 'wikipedia', 'wikipedia:en', 'wikimedia_commons', 'name:local', ...NAME_TAGS];
+
+/**
+ * Two records with the same key get the same photos from a lookup, so one
+ * lookup can stand for both. A record merged with another source's since,
+ * or given another name or item, has another key and is looked up again.
+ */
+export function photoLookupKey(place: Pick<RawPlace, 'name' | 'lat' | 'lon' | 'tags'>): string {
+  return JSON.stringify([place.name, place.lat, place.lon, ...PHOTO_KEY_TAGS.map((tag) => place.tags[tag] ?? '')]);
+}
+
+const copyImages = (images: PlaceImage[]): PlaceImage[] => images.map((image) => ({ ...image }));
 
 /**
  * Resolve ultra-HD imagery for a batch of places.
@@ -870,176 +1209,238 @@ export async function fetchImagesForPlaces(
   const result = new Map<string, PlaceImage[]>();
   if (places.length === 0 || perPlace <= 0) return result;
 
-  // --- Pass 1: Wikidata P18 (batched) ------------------------------------
-  const qidByPlace = new Map<string, string>();
-  for (const place of places) {
-    const qid = place.tags.wikidata?.trim();
-    if (qid && /^Q\d+$/.test(qid)) qidByPlace.set(place.id, qid);
-  }
+  const placesWithPhoto = () => [...result.values()].filter((images) => countTowardsQuota(images) > 0).length;
 
-  const filesByQid = await wikidataImageFiles([...new Set(qidByPlace.values())]);
-  const allFileTitles = [...new Set(
-    [...filesByQid.values()].flat().map((file) => `File:${file.replace(/^File:/, '')}`),
-  )];
-  const commonsByTitle = await commonsImageInfo(allFileTitles);
-
-  for (const place of places) {
-    const qid = qidByPlace.get(place.id);
-    if (!qid) continue;
-    const images = (filesByQid.get(qid) ?? [])
-      .map((file) => commonsByTitle.get(`File:${file.replace(/^File:/, '')}`))
-      .filter((image): image is PlaceImage => Boolean(image))
-      .map((image) => ({ ...image, source: 'wikidata' as const }));
-    if (images.length > 0) result.set(place.id, images);
-  }
-
-  // --- Pass 2+: everything else, per place, cheapest-and-surest first -----
-  // Low-resolution hits must not fill the quota: a place holding ten small
-  // thumbnails would stop searching and then be dropped for having no HD
-  // photo, when a later source had one.
-  const needsMore = places.filter((place) => countTowardsQuota(result.get(place.id) ?? []) < perPlace);
-
-  await mapLimitSettled(needsMore, config.imageLookupConcurrency, async (place) => {
-    const collected = [...(result.get(place.id) ?? [])];
-    const short = () => countTowardsQuota(collected) < perPlace;
-
-    // 2. The article's lead image — guaranteed to depict this place.
-    const wikipediaTag = place.tags.wikipedia ?? place.tags['wikipedia:en'];
-    const parsed = wikipediaTag ? /^([a-z-]{2,12}):(.+)$/i.exec(wikipediaTag.trim()) : null;
-    const lang = parsed ? parsed[1]!.toLowerCase() : 'en';
-    const articleTitle = parsed ? parsed[2]! : wikipediaTag?.trim();
-
-    // 3. The whole Commons category — usually the biggest single haul.
-    const category = place.tags.wikimedia_commons?.trim();
-
-    // Run Wikipedia lead image and Commons category in parallel (independent sources)
-    const parallelResults = await Promise.allSettled([
-      short() && wikipediaTag ? wikipediaLeadImage(wikipediaTag) : Promise.resolve(null),
-      short() && category ? commonsCategoryImages(category, perPlace) : Promise.resolve([]),
-    ]);
-
-    for (const result of parallelResults) {
-      if (result.status === 'fulfilled' && result.value) {
-        if (Array.isArray(result.value)) {
-          collected.push(...result.value);
-        } else {
-          collected.push(result.value);
-        }
+  const lookUpGroup = async (wholeGroup: RawPlace[]): Promise<void> => {
+    // Places an earlier lookup in this search already answered for.
+    const group: RawPlace[] = [];
+    for (const place of wholeGroup) {
+      const earlier = options.known?.get(photoLookupKey(place));
+      if (!earlier) {
+        group.push(place);
+        continue;
       }
+      options.lookedUp?.add(place.id);
+      if (earlier.length > 0) result.set(place.id, copyImages(earlier));
+    }
+    if (group.length === 0) return;
+    /** Kept for a later lookup once this place's lookup has run to the end. */
+    const remember = (place: RawPlace) => options.known?.set(photoLookupKey(place), copyImages(result.get(place.id) ?? []));
+
+    // --- Pass 1: Wikidata P18 (batched) ------------------------------------
+    const qidByPlace = new Map<string, string>();
+    for (const place of group) {
+      const qid = place.tags.wikidata?.trim();
+      if (qid && /^Q\d+$/.test(qid)) qidByPlace.set(place.id, qid);
     }
 
-    // 4. Everything embedded in the Wikipedia article.
-    if (short() && articleTitle) {
-      collected.push(
-        ...(await wikipediaArticleImages(lang, articleTitle, perPlace - collected.length)),
-      );
+    const filesByQid = await wikidataImageFiles([...new Set(qidByPlace.values())]);
+    const allFileTitles = [...new Set(
+      [...filesByQid.values()].flat().map((file) => `File:${file.replace(/^File:/, '')}`),
+    )];
+    // Wikidata's own photo of the place: nothing to check in its description.
+    const commonsByTitle = await commonsImageInfo(allFileTitles, { describe: false });
+
+    for (const place of group) {
+      const qid = qidByPlace.get(place.id);
+      if (!qid) continue;
+      const images = (filesByQid.get(qid) ?? [])
+        .map((file) => commonsByTitle.get(`File:${file.replace(/^File:/, '')}`))
+        .filter((image): image is PlaceImage => Boolean(image))
+        .map((image) => ({ ...image, source: 'wikidata' as const }));
+      if (images.length > 0) result.set(place.id, images);
     }
 
-    // Commons indexes Chinese sites under their Chinese names, so a place whose
-    // name we translated to English must also be searched under its original.
-    const localName = place.tags['name:local'];
-    const searchNames = [...new Set([place.name, localName].filter(Boolean))] as string[];
+    // --- Pass 2+: everything else, per place, cheapest-and-surest first -----
+    // Low-resolution hits must not fill the quota: a place holding ten small
+    // thumbnails would stop searching and then be dropped for having no HD
+    // photo, when a later source had one.
+    const needsMore = group.filter((place) => countTowardsQuota(result.get(place.id) ?? []) < perPlace);
 
-    // A photo found by position or by a loose search is kept only when its own
-    // title, description or categories name the place. Without this, a Shenzhen
-    // batch filled museum folders with nearby cars, shops and metro platforms.
-    const placeNames = [...new Set([
-      ...searchNames,
-      ...NAME_TAGS.flatMap((tag) => (place.tags[tag] ?? '').split(';')),
-    ].map((name) => name.trim()).filter(Boolean))];
-    const aboutPlace = (images: PlaceImage[]) => images.filter((image) => !UNLINKED_SOURCES.has(image.source)
-      || describesPlace(image.about ?? image.title ?? '', placeNames, options.city));
+    for (const place of group) {
+      if (needsMore.includes(place)) continue;
+      options.lookedUp?.add(place.id);
+      remember(place);
+    }
 
-    // 4b-6. The independent archives, asked together rather than in turn.
-    //
-    // These share no state and none can answer for another, so waiting for each
-    // before starting the next only added their latencies up: profiling a
-    // 12-place lookup showed 141 requests taking 155s, almost all of it spent
-    // waiting. Asked at once, a place costs about one round-trip instead of
-    // five. Each is still asked only for what is missing, and the quota is
-    // re-checked afterwards, so the paid sources below stay a last resort.
-    if (short()) {
-      const wanted = perPlace - countTowardsQuota(collected);
+    await mapLimitSettled(needsMore, config.imageLookupConcurrency, async (place) => {
+      options.lookedUp?.add(place.id);
+      const collected = [...(result.get(place.id) ?? [])];
+      const short = () => countTowardsQuota(collected) < perPlace;
 
-      // The independent archives, asked together rather than in turn. Asking
-      // Commons' own queries one at a time instead was measured slower with no
-      // more photos, so they go in the same batch.
-      const lookups: Array<Promise<PlaceImage[]>> = [
-        // 4b. Photographs taken AT the coordinates. More reliable than any
-        // name match — "Bell Tower" exists in a hundred cities, but this bell
-        // tower is only at these coordinates.
-        commonsGeoSearch(
-          place,
-          // Most nearby photos are of something else and are dropped below,
-          // so ask for more than are wanted.
-          Math.min(wanted * 4, 40),
-          commonsApi,
-          toPlaceImage,
-          // Through the gateway, only the nearby files that name the place.
-          // Every title found costs a share of a one-at-a-time imageinfo
-          // lookup, and of the hundred nearest files almost none survive the
-          // name check below: a Karachi "all places" search spent most of its
-          // photo time resolving files of other buildings, for 79 places that
-          // ended with no photo at all.
-          async () => (await Promise.all(searchNames.map((name) => commonsFilesViaGateway(
-            commonsGatewayQuery.near(place.lat, place.lon, config.images.geoRadiusKm, nameQueryTerms(name, searchCity)),
-            wanted,
-            'commons-geo',
-          )))).flat(),
-        ),
-      ];
+      // 2. The article's lead image — guaranteed to depict this place.
+      const wikipediaTag = place.tags.wikipedia ?? place.tags['wikipedia:en'];
+      const parsed = wikipediaTag ? /^([a-z-]{2,12}):(.+)$/i.exec(wikipediaTag.trim()) : null;
+      const lang = parsed ? parsed[1]!.toLowerCase() : 'en';
+      const articleTitle = parsed ? parsed[2]! : wikipediaTag?.trim();
 
-      // 4c. Flickr, restricted to reusable licences and searched by position.
-      if (config.images.flickrApiKey) lookups.push(flickrGeoSearch(place, searchCity, wanted));
-      // 4d. Europeana — museums, monuments and archives, open-reuse items only.
-      if (config.images.europeanaApiKey) lookups.push(europeanaSearch(place, searchCity, wanted));
+      // 3. The whole Commons category — usually the biggest single haul.
+      const category = place.tags.wikimedia_commons?.trim();
 
-      if (allowTextSearch) {
-        for (const term of searchNames) {
-          const query = `${term} ${searchCity}`.trim();
-          // 5. Commons free-text search.  6. Openverse, CC-licensed, no key.
-          lookups.push(commonsSearch(query, wanted));
-          lookups.push(openverseSearch(query, wanted));
+      // Off unless WIKIPEDIA_IMAGES is set: see config.images.wikipediaImages.
+      const useWikipedia = config.images.wikipediaImages;
+
+      // Run Wikipedia lead image and Commons category in parallel (independent sources)
+      const parallelResults = await Promise.allSettled([
+        short() && useWikipedia && wikipediaTag ? wikipediaLeadImage(wikipediaTag) : Promise.resolve(null),
+        short() && category ? commonsCategoryImages(category, perPlace) : Promise.resolve([]),
+      ]);
+
+      for (const result of parallelResults) {
+        if (result.status === 'fulfilled' && result.value) {
+          if (Array.isArray(result.value)) {
+            collected.push(...result.value);
+          } else {
+            collected.push(result.value);
+          }
         }
       }
 
-      for (const outcome of await Promise.allSettled(lookups)) {
-        if (outcome.status === 'fulfilled') collected.push(...aboutPlace(outcome.value));
+      // 4. Everything embedded in the Wikipedia article.
+      if (short() && useWikipedia && articleTitle) {
+        collected.push(
+          ...(await wikipediaArticleImages(lang, articleTitle, perPlace - collected.length)),
+        );
       }
-    }
 
-    // 6b. The country's official tourism site, for what the open sources could
-    //     not fill. Its photos are all rights reserved and are marked so.
-    if (short() && allowTextSearch && options.countryCode) {
-      collected.push(...(await tourismImagesForPlace(
-        options.countryCode,
-        // English sites file places under their English names.
-        [...new Set([...searchNames, place.tags['name:en']].filter(Boolean))] as string[],
-        perPlace - countTowardsQuota(collected),
-        { deadline: tourismDeadline, city: options.city },
-      ).catch(() => [])));
-    }
+      // Commons indexes Chinese sites under their Chinese names, so a place whose
+      // name we translated to English must also be searched under its original.
+      const localName = place.tags['name:local'];
+      const searchNames = [...new Set([place.name, localName].filter(Boolean))] as string[];
 
-    // 7. Unsplash last: generic stock, only if a key is configured.
-    if (short() && allowTextSearch && config.unsplashAccessKey) {
-      const query = `${place.name} ${searchCity} ${options.country}`.trim();
-      collected.push(...(await unsplashSearch(query, perPlace - collected.length)));
-    }
+      // A photo found by position or by a loose search is kept only when its own
+      // title, description or categories name the place. Without this, a Shenzhen
+      // batch filled museum folders with nearby cars, shops and metro platforms.
+      const placeNames = [...new Set([
+        ...searchNames,
+        ...NAME_TAGS.flatMap((tag) => (place.tags[tag] ?? '').split(';')),
+      ].map((name) => name.trim()).filter(Boolean))];
+      const aboutPlace = (images: PlaceImage[]) => images.filter((image) => photoFitsPlace(image, place, placeNames, options.city));
+      // A vague name is searched by position only (4b above), unless Wikidata
+      // or Wikipedia knows the place: searched by name, "Carmen" and "Ultraman"
+      // found every Carmen and Ultraman photo in Tokyo. It also saves a query.
+      const notable = Boolean(place.tags.wikidata || place.tags.wikipedia || place.tags['wikipedia:en']);
+      const textSearchNames = searchNames.filter((name) => notable || !isVagueName(name, searchCity));
 
-    // 8. Web image search: only when configured, and only for what the
-    //    licensed sources above could not fill. One query per place -- it is
-    //    paid per request.
-    if (short() && allowTextSearch && config.images.braveApiKey) {
-      const query = `${place.name} ${searchCity} ${options.country}`.trim();
-      collected.push(...(await braveImageSearch(query, perPlace - countTowardsQuota(collected))));
-    }
+      // 4b-6. The independent archives, asked together rather than in turn.
+      //
+      // These share no state and none can answer for another, so waiting for each
+      // before starting the next only added their latencies up: profiling a
+      // 12-place lookup showed 141 requests taking 155s, almost all of it spent
+      // waiting. Asked at once, a place costs about one round-trip instead of
+      // five. Each is still asked only for what is missing, and the quota is
+      // re-checked afterwards, so the paid sources below stay a last resort.
+      if (short()) {
+        const wanted = perPlace - countTowardsQuota(collected);
 
-    if (collected.length > 0) result.set(place.id, collected);
-  });
+        // The independent archives, asked together rather than in turn. Asking
+        // Commons' own queries one at a time instead was measured slower with no
+        // more photos, so they go in the same batch.
+        const lookups: Array<Promise<PlaceImage[]>> = [
+          // 4b. Photographs taken AT the coordinates. More reliable than any
+          // name match — "Bell Tower" exists in a hundred cities, but this bell
+          // tower is only at these coordinates.
+          commonsGeoSearch(
+            place,
+            // Most nearby photos are of something else and are dropped below,
+            // so ask for more than are wanted.
+            Math.min(wanted * 4, 40),
+            commonsApi,
+            toPlaceImage,
+            // Through the gateway, only the nearby files that name the place.
+            // Every title found costs a share of a one-at-a-time imageinfo
+            // lookup, and of the hundred nearest files almost none survive the
+            // name check below: a Karachi "all places" search spent most of its
+            // photo time resolving files of other buildings, for 79 places that
+            // ended with no photo at all.
+            async () => (await Promise.all(searchNames.map((name) => commonsFilesViaGateway(
+              commonsGatewayQuery.near(place.lat, place.lon, config.images.geoRadiusKm, nameQueryTerms(name, searchCity)),
+              wanted,
+              'commons-geo',
+            )))).flat(),
+          ),
+        ];
+
+        // 4c. Flickr, restricted to reusable licences and searched by position.
+        if (config.images.flickrApiKey) lookups.push(flickrGeoSearch(place, searchCity, wanted));
+        // 4d. Europeana — museums, monuments and archives, open-reuse items only.
+        if (config.images.europeanaApiKey) lookups.push(europeanaSearch(place, searchCity, wanted));
+
+        if (allowTextSearch) {
+          for (const term of textSearchNames) {
+            const query = `${term} ${searchCity}`.trim();
+            // 5. Commons free-text search.  6. Openverse, CC-licensed, no key.
+            lookups.push(commonsSearch(query, wanted));
+            lookups.push(openverseSearch(query, wanted));
+          }
+        }
+
+        for (const outcome of await Promise.allSettled(lookups)) {
+          if (outcome.status === 'fulfilled') collected.push(...aboutPlace(outcome.value));
+        }
+      }
+
+      // 6b. The country's official tourism site, for what the open sources could
+      //     not fill. Its photos are all rights reserved and are marked so.
+      if (short() && allowTextSearch && options.countryCode) {
+        collected.push(...(await tourismImagesForPlace(
+          options.countryCode,
+          // English sites file places under their English names.
+          [...new Set([...searchNames, place.tags['name:en']].filter(Boolean))] as string[],
+          perPlace - countTowardsQuota(collected),
+          { deadline: tourismDeadline, city: options.city },
+        ).catch(() => [])));
+      }
+
+      // 7. Unsplash last: generic stock, only if a key is configured.
+      if (short() && allowTextSearch && config.unsplashAccessKey) {
+        const query = `${place.name} ${searchCity} ${options.country}`.trim();
+        collected.push(...(await unsplashSearch(query, perPlace - collected.length)));
+      }
+
+      // 8. Web image search: only when configured, and only for what the
+      //    licensed sources above could not fill. One query per place -- it is
+      //    paid per request.
+      if (short() && allowTextSearch && config.images.braveApiKey) {
+        const query = `${place.name} ${searchCity} ${options.country}`.trim();
+        collected.push(...(await braveImageSearch(query, perPlace - countTowardsQuota(collected))));
+      }
+
+      if (collected.length > 0) result.set(place.id, collected);
+      remember(place);
+    });
+  };
+
+  /** A place's photos as it would show them, before photos are shared out between places. */
+  const asShown = (images: PlaceImage[]): PlaceImage[] => {
+    const eligible = config.requireImages ? images.filter(isHdImage) : images;
+    return rankImages(eligible).slice(0, perPlace).map(({ about: _about, takenAt: _takenAt, ...image }) => image);
+  };
+
+  // Best first, a group at a time, when the caller has a number of places in
+  // mind (once that many have a photo, the rest are not needed) or may stop
+  // between groups. Otherwise every place is looked up at once, and onGroup
+  // hears once, at the end.
+  const grouped = options.enough !== undefined || options.stop !== undefined;
+  for (const group of grouped ? chunk(places, LOOKUP_GROUP_SIZE) : [places]) {
+    if (options.enough !== undefined && placesWithPhoto() >= options.enough) break;
+    if (options.stop?.()) break;
+    await lookUpGroup(group);
+    if (options.onGroup) {
+      const found = group
+        .map((place) => ({ place, images: asShown(result.get(place.id) ?? []) }))
+        .filter((entry) => entry.images.length > 0);
+      if (found.length > 0) options.onGroup(found);
+    }
+  }
+  cancelSignal()?.throwIfAborted();
 
   // --- Rank and trim ------------------------------------------------------
   for (const images of result.values()) {
-    for (const image of images) delete image.about;
+    for (const image of images) {
+      delete image.about;
+      delete image.takenAt;
+    }
   }
   for (const [placeId, images] of result) {
     const eligible = config.requireImages ? images.filter(isHdImage) : images;
@@ -1093,7 +1494,12 @@ function dedupeAcrossPlaces(places: RawPlace[], result: Map<string, PlaceImage[]
   // those. Trimming to the quota first, as before, let an earlier place claim
   // a later one's top photos and left it nothing, though it had more below the
   // cut: a museum with two good photos of its own came back empty.
+  // Once per place: a second record under the same id would find every
+  // photo of its own already claimed, and leave the place with none.
+  const sharedOut = new Set<string>();
   for (const place of places) {
+    if (sharedOut.has(place.id)) continue;
+    sharedOut.add(place.id);
     const images = result.get(place.id);
     if (!images) continue;
 

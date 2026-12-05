@@ -1,9 +1,9 @@
 'use client';
 
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { browseFolder, fetchCategories, fetchSourceCatalogue } from '@/lib/api';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { browseFolder, fetchSourceCatalogue } from '@/lib/api';
 import type { SourceLink } from '@/lib/types';
-import type { CategorySuggestion, SearchQuery } from '@/lib/types';
+import type { SearchQuery } from '@/lib/types';
 import { ALL_COLOUR, PRIMARY_BUTTON, pickColour } from '@/lib/palette';
 
 export interface SearchFormValues extends SearchQuery {
@@ -44,10 +44,9 @@ export function keywordParts(keyword: string): string[] {
   return keyword.split(',').map((part) => part.trim()).filter(Boolean);
 }
 
-/** Empty counts as "all" - it is the default, not a missing answer. */
+/** Whether "All places" was chosen. A blank field is not yet an answer. */
 export function isAll(keyword: string): boolean {
-  const value = keyword.trim().toLowerCase();
-  return value.length === 0 || value === ALL_PLACES;
+  return keyword.trim().toLowerCase() === ALL_PLACES;
 }
 
 export default function SearchForm({
@@ -60,7 +59,6 @@ export default function SearchForm({
 }: SearchFormProps) {
   const hero = variant === 'hero';
   const [values, setValues] = useState<SearchFormValues>(initialValues);
-  const [categories, setCategories] = useState<CategorySuggestion[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const keywordRef = useRef<HTMLInputElement>(null);
@@ -69,18 +67,11 @@ export default function SearchForm({
   const [adding, setAdding] = useState(false);
   const [custom, setCustom] = useState('');
   const [hintVisible, setHintVisible] = useState(false);
-  const listId = useId();
 
   // Lets the parent fill the form (e.g. the "try an example" button).
   useEffect(() => {
     if (controlled) setValues(controlled);
   }, [controlled]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void fetchCategories(controller.signal).then(setCategories);
-    return () => controller.abort();
-  }, []);
 
   /**
    * Appends a type to the search box and leaves the cursor after the comma.
@@ -113,9 +104,10 @@ export default function SearchForm({
     setValues((previous) => ({ ...previous, [key]: value }));
   }
 
-  // A blank keyword searches for everything, so it is never a blocker.
-  const keyword = values.keyword.trim() || ALL_PLACES;
+  // Nothing is filled in for the user: they type what to find or pick it.
+  const keyword = values.keyword.trim();
   const missing: string[] = [];
+  if (!keyword) missing.push('what to find');
   if (!values.city.trim()) missing.push('a city');
   if (!values.country.trim()) missing.push('a country');
   // The results are written into this folder, so a search without one would
@@ -145,26 +137,16 @@ export default function SearchForm({
           <Field label="What to find" big={hero}>
             <input
               ref={keywordRef}
-              list={listId}
               className={input}
-              placeholder="all"
               value={values.keyword}
               autoComplete="off"
               onChange={(event) => update('keyword', event.target.value)}
             />
-            <datalist id={listId}>
-              {categories.map((category) => (
-                <option key={category.id} value={category.example}>
-                  {category.label}
-                </option>
-              ))}
-            </datalist>
           </Field>
         </div>
         <Field label="City" big={hero}>
           <input
             className={input}
-            placeholder="Kyoto"
             value={values.city}
             autoComplete="address-level2"
             onChange={(event) => update('city', event.target.value)}
@@ -173,7 +155,6 @@ export default function SearchForm({
         <Field label="Country" big={hero}>
           <input
             className={input}
-            placeholder="Japan"
             value={values.country}
             autoComplete="country-name"
             onChange={(event) => update('country', event.target.value)}
@@ -203,7 +184,7 @@ export default function SearchForm({
               onClick={() => {
                 if (chosen) {
                   const next = keywordParts(values.keyword).filter((part) => part !== pick);
-                  update('keyword', next.length > 0 ? next.join(', ') : ALL_PLACES);
+                  update('keyword', next.join(', '));
                   return;
                 }
                 addKeyword(pick);

@@ -9,13 +9,15 @@ import { cacheKeyFor, getStore } from './cache.js';
 import { discoverViaNominatim, discoverViaWikidata } from './discovery.js';
 import { geocodeCity, isWithinArea } from './geocode.js';
 import { runGoogleSearch } from './googleSearch.js';
-import { fetchImagesForPlaces, selectIllustrated, isCommonsUnreachable, isCommonsViaGateway } from './images.js';
+import { fetchImagesForPlaces, photoLookupKey, selectIllustrated, isCommonsUnreachable, isCommonsViaGateway, type ImageLookupOptions } from './images.js';
+import { linkToWikidataItems } from './sameItem.js';
 import { enrichPlaces, type EnrichedPlace } from './llm.js';
 import { dedupePlaces, informationScore, OverpassError, searchOverpass, type OverpassSearchResult } from './overpass.js';
-import { setStage, type SearchProgress } from './progress.js';
+import { startPhotoPrefetch, type PhotoPrefetch } from './photoPrefetch.js';
+import { setStage, showFound, showsPlaces, type SearchProgress } from './progress.js';
 import { semanticDedupe } from './semanticDedupe.js';
 import { applyEnglishNames } from './translate.js';
-import type { Place, PlaceImage, RawPlace, SearchQuery, SearchResult, SourceLink } from '../types.js';
+import type { GeoArea, Place, PlaceImage, RawPlace, SearchQuery, SearchResult, SourceLink } from '../types.js';
 
 function wikipediaUrl(tag: string | undefined): string | undefined {
   if (!tag) return undefined;
@@ -53,6 +55,12 @@ export interface RunSearchOptions {
    * read from nor saved to the cache, since what they leave out changes.
    */
   exclude?: (place: RawPlace) => boolean;
+  /**
+   * Download the photos of the places found while the search runs, for the
+   * save that follows it to take (photoPrefetch.ts). For a search whose
+   * places are saved straight after, as the app's always are.
+   */
+  prefetchPhotos?: boolean;
 }
 
 /**
@@ -71,12 +79,18 @@ const IMAGE_LOOKUP_OVERSAMPLE = 2;
 /** Passes over the candidate pool before a search settles for fewer than its limit. */
 const MAX_SEARCH_ROUNDS = 3;
 
+/** Candidates the first round takes per place still missing: more than needed, so the filter has something to reject. */
+const FIRST_ROUND_TAKE = 1.8;
+
 /** Services every OSM search queries, whatever it finds. */
-const DISCOVERY_SOURCES: SourceLink[] = [
-  { label: 'OpenStreetMap Overpass', url: 'https://overpass-api.de/', kind: 'discovery' },
-  { label: 'Wikidata SPARQL', url: 'https://query.wikidata.org/sparql', kind: 'discovery' },
-  { label: 'Nominatim Geocoding', url: 'https://nominatim.openstreetmap.org/', kind: 'discovery' },
-];
+const DISCOVERY_SOURCES = {
+  overpass: { label: 'OpenStreetMap Overpass', url: 'https://overpass-api.de/', kind: 'discovery' },
+  wikidata: { label: 'Wikidata SPARQL', url: 'https://query.wikidata.org/sparql', kind: 'discovery' },
+  nominatim: { label: 'Nominatim Geocoding', url: 'https://nominatim.openstreetmap.org/', kind: 'discovery' },
+} satisfies Record<string, SourceLink>;
+
+/** Which place finders answered a search in time. Nominatim always does: it found the city. */
+export type DiscoveryAnswered = { overpass: boolean; wikidata: boolean };
 
 /** Where imagery can come from, keyed by the tag each image carries. */
 const IMAGE_SOURCES: Record<string, { label: string; url: string }> = {
@@ -99,6 +113,27 @@ const IMAGE_SOURCES: Record<string, { label: string; url: string }> = {
  *
  * A finished search reports what it actually used; this is the menu.
  */
+/** Whether a photo search asks this source, given the keys and switches set. */
+export function imageSourceAsked(key: string): boolean {
+  switch (key) {
+    case 'wikipedia':
+    case 'wikipedia-article':
+      return config.images.wikipediaImages;
+    case 'openverse':
+      return config.openverseEnabled;
+    case 'flickr':
+      return Boolean(config.images.flickrApiKey);
+    case 'europeana':
+      return Boolean(config.images.europeanaApiKey);
+    case 'unsplash':
+      return Boolean(config.unsplashAccessKey);
+    case 'brave':
+      return Boolean(config.images.braveApiKey);
+    default:
+      return true;
+  }
+}
+
 export function sourceCatalogue(country?: string): SourceLink[] {
   const seen = new Set<string>();
   const out: SourceLink[] = [];
@@ -116,7 +151,7 @@ export function sourceCatalogue(country?: string): SourceLink[] {
     out.push(link);
   }
 
-  for (const source of DISCOVERY_SOURCES) {
+  for (const source of Object.values(DISCOVERY_SOURCES)) {
     seen.add(source.url.toLowerCase());
     out.push(source);
   }
@@ -124,8 +159,10 @@ export function sourceCatalogue(country?: string): SourceLink[] {
   for (const [key, info] of Object.entries(IMAGE_SOURCES)) {
     // Google imagery only exists in the Google edition.
     if (key === 'google' && config.placeSource === 'osm') continue;
-    // Web image search is only a source when the operator has enabled it.
-    if (key === 'brave' && !config.images.braveApiKey) continue;
+    // Only the sources a search will actually ask: one that is switched off
+    // or has no key is not listed. A user counted the list and took every
+    // entry to be searched for every place.
+    if (!imageSourceAsked(key)) continue;
     if (seen.has(info.url.toLowerCase())) continue;
     seen.add(info.url.toLowerCase());
     out.push({ label: info.label, url: info.url, kind: 'image' });
@@ -172,9 +209,10 @@ export async function beforeDeadline<T>(promise: Promise<T>, at: number): Promis
 }
 
 /** Collect unique sources used during the search. */
-function collectSources(
+export function collectSources(
   places: Place[],
   includeImages: boolean,
+  answered: DiscoveryAnswered,
   extraSources?: string | string[],
   tourism?: TourismSource,
   reference?: CountryReference,
@@ -198,8 +236,12 @@ function collectSources(
 
   for (const link of countryLinks(reference)) add(link.label, link.url, link.kind);
 
-  // Discovery sources — every search hits all three.
-  for (const source of DISCOVERY_SOURCES) add(source.label, source.url, source.kind);
+  // Every search asks all three, but one that did not answer in time gave
+  // this result nothing. A Tokyo search listed Overpass and Wikidata after
+  // both had timed out, and the list was read as what the search used.
+  if (answered.overpass) add(DISCOVERY_SOURCES.overpass.label, DISCOVERY_SOURCES.overpass.url, 'discovery');
+  if (answered.wikidata) add(DISCOVERY_SOURCES.wikidata.label, DISCOVERY_SOURCES.wikidata.url, 'discovery');
+  add(DISCOVERY_SOURCES.nominatim.label, DISCOVERY_SOURCES.nominatim.url, 'discovery');
 
   // Image sources
   if (includeImages) {
@@ -209,10 +251,11 @@ function collectSources(
         imageSources.add(image.source);
       }
     }
-    const IMAGE_SOURCE_MAP = IMAGE_SOURCES;
-    for (const source of imageSources) {
-      const info = IMAGE_SOURCE_MAP[source];
-      if (info) add(info.label, info.url, 'image');
+    // In the catalogue's order: the Commons lookups share one address, and
+    // the first to be added names it. Taken in photo order, a Tokyo result
+    // called all 331 Commons photos "Wikimedia Commons (Geo)".
+    for (const [key, info] of Object.entries(IMAGE_SOURCES)) {
+      if (imageSources.has(key)) add(info.label, info.url, 'image');
     }
 
     // Add Wikipedia article source pages from place images
@@ -257,7 +300,165 @@ function collectSources(
   return sources;
 }
 
+/** A checked place as the search reports it. */
+function buildPlace(place: RawPlace, enriched: EnrichedPlace | undefined, images: PlaceImage[], area: GeoArea): Place {
+  // The cleaner sees the raw OSM tags, so it happily echoes the original
+  // script name back. Never let that undo a resolved English name.
+  const enrichedName = enriched?.name && !(isMostlyNonLatin(enriched.name) && !isMostlyNonLatin(place.name))
+    ? enriched.name
+    : '';
+  return {
+    ...place,
+    name: enrichedName || place.name,
+    summary: enriched?.summary ?? '',
+    contact: enriched?.contact ?? {},
+    qualityScore: enriched?.qualityScore ?? 50,
+    llmProcessed: enriched?.llmProcessed ?? false,
+    images,
+    travelLinks: buildTravelLinks({
+      name: enriched?.name || place.name,
+      city: area.city,
+      country: area.country,
+      countryCode: area.countryCode,
+    }),
+    wikipediaUrl: wikipediaUrl(place.tags.wikipedia),
+    wikidataUrl: wikidataUrl(place.tags.wikidata),
+    googleMapsUrl: googleMapsUrl(place),
+    osmUrl: `https://www.openstreetmap.org/${place.osmType}/${place.osmId}`,
+  };
+}
+
+/**
+ * Work done on a place ahead of the search proper, kept by what the place
+ * was then. The search reuses it only for a place it has exactly so: one it
+ * merged with a later source's record, or named or linked otherwise, is
+ * checked again from the start.
+ */
+interface SearchMemo {
+  /** The relevance check's answer, by checkKey. */
+  checked: Map<string, EnrichedPlace>;
+  /** Photo lookups, by photoLookupKey. */
+  photos: Map<string, PlaceImage[]>;
+  /** What the checks ahead had to say, such as a model that did not answer. */
+  warnings: Set<string>;
+}
+
+/** Everything the relevance check reads from a place. */
+function checkKey(place: RawPlace): string {
+  return JSON.stringify([
+    place.name, place.lat, place.lon, place.category, place.categoryLabel,
+    Object.entries(place.tags).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  ]);
+}
+
+interface AheadContext {
+  keyword: string;
+  area: GeoArea;
+  limit: number;
+  useLlm: boolean;
+  includeImages: boolean;
+  kindIds: string[];
+  exclude?: (place: RawPlace) => boolean;
+  imageOptions: ImageLookupOptions;
+  memo: SearchMemo;
+  /** The places in the area that the sources have answered with so far. */
+  known: () => RawPlace[];
+  /** Settles when another source answers, or the search stops waiting for them. */
+  nextAnswer: () => Promise<unknown>;
+  /** True once the search proper takes over. */
+  over: () => boolean;
+  show: (places: Place[]) => void;
+  /** Photos to download ahead of the save. */
+  prefetch: (images: PlaceImage[]) => void;
+  status: (message: string) => void;
+}
+
+/**
+ * While the slower sources are still answering, check and show the places
+ * the others found. Takes the best places first, as the search's first round
+ * would, and no more than that round takes. Never fails the search: anything
+ * it could not do, the search proper does.
+ */
+async function workAhead(ctx: AheadContext): Promise<void> {
+  const started = new Set<string>();
+  const budget = Math.ceil(ctx.limit * FIRST_ROUND_TAKE);
+  try {
+    while (!ctx.over() && started.size < budget) {
+      // Copies: naming renames places in place, and the search proper starts
+      // from the records as the sources gave them.
+      const fresh = dedupePlaces(structuredClone(ctx.known()))
+        .filter((place) => !started.has(place.id) && !ctx.exclude?.(place))
+        .sort((a, b) => informationScore(b) - informationScore(a));
+      const candidates = interleaveByKind(fresh, ctx.kindIds).slice(0, budget - started.size);
+      if (candidates.length === 0) {
+        await ctx.nextAnswer();
+        continue;
+      }
+      for (const place of candidates) started.add(place.id);
+      await checkAhead(candidates, ctx);
+    }
+  } catch {
+    // The search proper checks these places itself.
+  }
+}
+
+/** One batch of the work ahead: the search's own steps, kept in `ctx.memo`. */
+async function checkAhead(candidates: RawPlace[], ctx: AheadContext): Promise<void> {
+  ctx.status(`Checking the ${candidates.length} places found so far while the other sources answer`);
+  const naming = await applyEnglishNames(candidates).catch(() => ({ translated: 0 }));
+  const exact = naming.translated > 0 ? dedupePlaces(candidates) : candidates;
+  const semantic = await semanticDedupe(exact).catch(() => ({ places: exact }));
+  const named = ctx.exclude ? semantic.places.filter((place) => !ctx.exclude!(place)) : semantic.places;
+  if (named.length === 0 || ctx.over()) return;
+
+  const enrichment = await enrichPlaces(named, {
+    keyword: ctx.keyword,
+    city: ctx.area.city,
+    country: ctx.area.country,
+    useLlm: ctx.useLlm,
+  });
+  for (const warning of enrichment.warnings) ctx.memo.warnings.add(warning);
+  const checked = new Map(enrichment.places.map((entry) => [entry.placeId, entry]));
+  for (const place of named) {
+    const entry = checked.get(place.id);
+    if (entry) ctx.memo.checked.set(checkKey(place), entry);
+  }
+
+  const quality = (place: RawPlace) => checked.get(place.id)?.qualityScore ?? 0;
+  const relevant = interleaveByKind(
+    named.filter((place) => checked.get(place.id)?.keep !== false).sort((a, b) => quality(b) - quality(a)),
+    ctx.kindIds,
+  );
+  if (!ctx.includeImages) {
+    ctx.show(relevant.map((place) => buildPlace(place, checked.get(place.id), [], ctx.area)));
+    return;
+  }
+  if (ctx.over()) return;
+  await fetchImagesForPlaces(relevant, {
+    ...ctx.imageOptions,
+    known: ctx.memo.photos,
+    stop: ctx.over,
+    onGroup: (found) => {
+      ctx.prefetch(found.flatMap(({ images }) => images));
+      ctx.show(found.map(({ place, images }) => buildPlace(place, checked.get(place.id), images, ctx.area)));
+    },
+  });
+}
+
 export async function runSearch(query: SearchQuery, options: RunSearchOptions = {}): Promise<SearchResult> {
+  const prefetch = options.prefetchPhotos && query.includeImages !== false ? startPhotoPrefetch() : undefined;
+  let result: SearchResult | undefined;
+  try {
+    result = await searchOnce(query, options, prefetch);
+    return result;
+  } finally {
+    // From here on only the photos the save will write keep downloading, in
+    // the order it writes them (a result from the cache included).
+    prefetch?.finish(result?.places.flatMap((place) => place.images.slice(0, config.limits.maxImagesPerPlace)));
+  }
+}
+
+async function searchOnce(query: SearchQuery, options: RunSearchOptions, prefetch: PhotoPrefetch | undefined): Promise<SearchResult> {
   const startedAt = Date.now();
   const warnings: string[] = [];
 
@@ -315,10 +516,87 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
     (result) => (settled.overpass = { ok: true, result }),
     (error: unknown) => (settled.overpass = { ok: false, error }),
   );
+  let wikidataFailed = false;
   const wikidataAnswer = discoverViaWikidata(resolved, area, limit, stopWikidata.signal)
-    .catch(() => [] as RawPlace[])
+    .catch(() => {
+      wikidataFailed = true;
+      return [] as RawPlace[];
+    })
     .then((places) => (settled.wikidata = places));
-  const nominatimFound = await discoverViaNominatim(keyword, area, limit, resolved).catch(() => [] as RawPlace[]);
+  let nominatimSettled: RawPlace[] | undefined;
+  const nominatimAnswer = discoverViaNominatim(keyword, area, limit, resolved)
+    .catch(() => [] as RawPlace[])
+    .then((places) => (nominatimSettled = places));
+
+  // The requested kinds take turns, so "museums, parks, hotels" is not twelve
+  // hotels because hotels carry the most tags (lib/kinds.ts).
+  const kindIds = resolved.categories.map((category) => category.id);
+  // Already exported: dropped before anything is spent on them.
+  const exclude = options.exclude;
+  const imageOptions: ImageLookupOptions = {
+    city: area.city,
+    // "Karachi", not the geocoder's "Karachi Division": photo searches need every word.
+    searchCity: city,
+    country: area.country,
+    countryCode: area.countryCode,
+    perPlace: config.imagesPerPlace,
+  };
+
+  // Places are shown as they are found, up to the limit; one shown again
+  // (renamed, or with its final photos) replaces itself on the page.
+  const shownIds = new Set<string>();
+  const show = (places: Place[]) => {
+    showFound(options.progress, places.filter((place) => {
+      if (shownIds.has(place.id)) return true;
+      if (shownIds.size >= limit) return false;
+      shownIds.add(place.id);
+      return true;
+    }));
+  };
+  const watched = showsPlaces(options.progress);
+
+  // While the slower sources are still answering, the places already found
+  // are checked and shown. On 4 December 2026 a Tokyo search waited 40 of its
+  // 61 discovery seconds on two sources that never answered, with Nominatim's
+  // places in hand. The search proper reuses that work for each place it
+  // still has unchanged, and decides everything afresh, so what it reports
+  // is what it would have reported without it.
+  const memo: SearchMemo = { checked: new Map(), photos: new Map(), warnings: new Set() };
+  let discoveryOver = false;
+  let endDiscovery!: () => void;
+  const discoveryEnded = new Promise<void>((resolve) => (endDiscovery = resolve));
+  const ahead = workAhead({
+    keyword,
+    area,
+    limit,
+    useLlm,
+    includeImages,
+    kindIds,
+    exclude,
+    imageOptions,
+    memo,
+    known: () => [
+      ...(settled.overpass?.ok ? settled.overpass.result.places : []),
+      ...(settled.wikidata ?? []).filter(inArea),
+      ...(nominatimSettled ?? []).filter(inArea),
+    ],
+    nextAnswer: () => Promise.race([
+      discoveryEnded,
+      ...(settled.overpass ? [] : [overpassAnswer]),
+      ...(settled.wikidata ? [] : [wikidataAnswer]),
+      ...(nominatimSettled ? [] : [nominatimAnswer]),
+    ]),
+    over: () => discoveryOver || Boolean(options.signal?.aborted),
+    show: (places) => {
+      if (watched) show(places);
+    },
+    prefetch: (images) => prefetch?.add(images),
+    status: (message) => {
+      if (!discoveryOver) setStage(options.progress, 'discovering', { message });
+    },
+  });
+
+  const nominatimFound = await nominatimAnswer;
   const nominatimPlaces = nominatimFound.filter(inArea);
 
   // Overpass and Wikidata each get until the deadline. Past it, the search
@@ -340,6 +618,7 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
     await Promise.race(pending);
   }
   const waitSeconds = Math.round(config.discoveryWaitMs / 1000);
+  const wikidataAnswered = Boolean(settled.wikidata) && !wikidataFailed;
   if (!settled.overpass) {
     stopOverpass.abort(new OverpassError(`the OpenStreetMap server did not answer within ${waitSeconds} s`));
   }
@@ -348,6 +627,11 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
     warnings.push(`Wikidata did not answer within ${waitSeconds} s, so the search went on without it.`);
   }
   const [overpassOutcome, wikidataFound] = await Promise.all([overpassAnswer, wikidataAnswer]);
+  // The work ahead stops at its next step; what it is in the middle of is
+  // work the search would do next anyway.
+  discoveryOver = true;
+  endDiscovery();
+  await ahead;
   const wikidataPlaces = wikidataFound.filter(inArea);
   // Counted by id: Wikidata answers once per type a place has.
   const outsideArea = new Set(
@@ -379,12 +663,13 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
   // OSM and Wikidata collapses into one richer record. Rank by informationScore
   // (not raw tag count) so a place with a Wikipedia article outranks one that
   // merely carries a lot of address tags.
-  const found = dedupePlaces([...overpassPlaces, ...wikidataPlaces, ...nominatimPlaces]).sort(
+  // Records of one place under two names first get its Wikidata item, so the
+  // merge below folds them together (services/sameItem.ts).
+  const linked = await linkToWikidataItems([...overpassPlaces, ...wikidataPlaces, ...nominatimPlaces]);
+  const found = dedupePlaces(linked).sort(
     (a, b) => informationScore(b) - informationScore(a),
   );
 
-  // Already exported: dropped before anything is spent on them.
-  const exclude = options.exclude;
   const rawPlaces = exclude ? found.filter((place) => !exclude(place)) : found;
   let alreadyExported = found.length - rawPlaces.length;
 
@@ -399,9 +684,6 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
     warnings.push(`No named "${keyword}" entries exist in OpenStreetMap for ${area.city}.`);
   }
 
-  // The requested kinds take turns, so "museums, parks, hotels" is not twelve
-  // hotels because hotels carry the most tags (lib/kinds.ts).
-  const kindIds = resolved.categories.map((category) => category.id);
   const pool = interleaveByKind(rawPlaces, kindIds);
   // A place without an HD photo is not worth exporting, so it is left out --
   // unless the operator turned photos off, when there is nothing to require.
@@ -428,7 +710,7 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
     const missing = limit - reported.length;
 
     // Send more candidates than needed so the filter has something to reject.
-    const take = Math.max(0, Math.ceil(missing * (rounds === 1 ? 1.8 : 2.5)) - carried.length);
+    const take = Math.max(0, Math.ceil(missing * (rounds === 1 ? FIRST_ROUND_TAKE : 2.5)) - carried.length);
     const candidates = pool.slice(offset, offset + take);
     offset += candidates.length;
 
@@ -460,11 +742,23 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
     let relevant: RawPlace[] = [];
     if (named.length > 0) {
       options.signal?.throwIfAborted();
+      // Places checked ahead, while discovery waited, are not checked again.
+      const unchecked: RawPlace[] = [];
+      for (const place of named) {
+        const earlier = memo.checked.get(checkKey(place));
+        if (!earlier) {
+          unchecked.push(place);
+          continue;
+        }
+        enrichedById.set(place.id, { ...earlier, placeId: place.id });
+        llmUsed ||= earlier.llmProcessed;
+        for (const warning of memo.warnings) roundWarnings.add(warning);
+      }
       setStage(options.progress, 'filtering', {
         total: named.length,
-        message: `Checking ${named.length} places are relevant`,
+        message: `Checking ${unchecked.length} places are relevant`,
       });
-      const enrichment = await enrichPlaces(named, {
+      const enrichment = await enrichPlaces(unchecked, {
         keyword,
         city: area.city,
         country: area.country,
@@ -494,6 +788,8 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
     const lookUp = requireImages ? missing * IMAGE_LOOKUP_OVERSAMPLE : missing;
     const kept = ranked.slice(0, lookUp);
     carried = ranked.slice(lookUp);
+    /** Places whose photos were looked up: once `missing` places have one, the rest are not. */
+    const lookedUp = new Set<string>();
 
     if (includeImages && kept.length > 0) {
       options.signal?.throwIfAborted();
@@ -503,12 +799,18 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
       });
       try {
         const found = await fetchImagesForPlaces(kept, {
-          city: area.city,
-          // "Karachi", not the geocoder's "Karachi Division": photo searches need every word.
-          searchCity: city,
-          country: area.country,
-          countryCode: area.countryCode,
-          perPlace: config.imagesPerPlace,
+          ...imageOptions,
+          // Best first: once the places still missing have a photo, the
+          // spare candidates are not needed.
+          enough: requireImages ? missing : undefined,
+          lookedUp,
+          known: memo.photos,
+          onGroup: watched || prefetch
+            ? (group) => {
+              prefetch?.add(group.flatMap(({ images }) => images));
+              if (watched) show(group.map(({ place, images }) => buildPlace(place, enrichedById.get(place.id), images, area)));
+            }
+            : undefined,
         });
         for (const [id, images] of found) imagesByPlace.set(id, images);
       } catch (error) {
@@ -516,18 +818,27 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
       }
     }
 
-    let chosen = kept.slice(0, missing);
+    // Places the lookup did not reach wait for the next round.
+    const reached = includeImages ? kept.filter((place) => lookedUp.has(place.id)) : kept;
+    if (reached.length < kept.length) {
+      carried = [...kept.filter((place) => !lookedUp.has(place.id)), ...carried];
+    }
+
+    let chosen = reached.slice(0, missing);
     if (requireImages) {
-      const { kept: illustrated, withoutImages: dropped } = selectIllustrated(kept, imagesByPlace, missing);
+      const { kept: illustrated, withoutImages: dropped } = selectIllustrated(reached, imagesByPlace, missing);
       chosen = illustrated;
       withoutImages += dropped;
     }
+    const added: RawPlace[] = [];
     for (const place of chosen) {
       if (reportedIds.has(place.id)) continue;
       reported.push(place);
+      added.push(place);
       reportedIds.add(place.id);
       reportedNames.add(place.name.trim().toLowerCase());
     }
+    if (watched) show(added.map((place) => buildPlace(place, enrichedById.get(place.id), imagesByPlace.get(place.id) ?? [], area)));
   }
 
   warnings.push(...roundWarnings);
@@ -557,37 +868,12 @@ export async function runSearch(query: SearchQuery, options: RunSearchOptions = 
     );
   }
 
-  const places: Place[] = reported.map((place) => {
-    const enriched = enrichedById.get(place.id);
-    // The cleaner sees the raw OSM tags, so it happily echoes the original
-    // script name back. Never let that undo a resolved English name.
-    const enrichedName = enriched?.name && !(isMostlyNonLatin(enriched.name) && !isMostlyNonLatin(place.name))
-      ? enriched.name
-      : '';
-    return {
-      ...place,
-      name: enrichedName || place.name,
-      summary: enriched?.summary ?? '',
-      contact: enriched?.contact ?? {},
-      qualityScore: enriched?.qualityScore ?? 50,
-      llmProcessed: enriched?.llmProcessed ?? false,
-      images: imagesByPlace.get(place.id) ?? [],
-      travelLinks: buildTravelLinks({
-        name: enriched?.name || place.name,
-        city: area.city,
-        country: area.country,
-        countryCode: area.countryCode,
-      }),
-      wikipediaUrl: wikipediaUrl(place.tags.wikipedia),
-      wikidataUrl: wikidataUrl(place.tags.wikidata),
-      googleMapsUrl: googleMapsUrl(place),
-      osmUrl: `https://www.openstreetmap.org/${place.osmType}/${place.osmId}`,
-    };
-  });
+  const places: Place[] = reported.map((place) => buildPlace(place, enrichedById.get(place.id), imagesByPlace.get(place.id) ?? [], area));
 
   const sources = collectSources(
     places,
     includeImages,
+    { overpass: overpassOutcome.ok, wikidata: wikidataAnswered },
     query.extraSources,
     config.crawl.tourismSources ? findTourismSource(area.countryCode, area.country) : undefined,
     findCountryReference(area.countryCode, area.country),

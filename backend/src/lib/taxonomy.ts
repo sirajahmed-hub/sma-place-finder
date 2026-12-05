@@ -118,6 +118,14 @@ export const CATEGORIES: PlaceCategory[] = [
     selectors: ['["amenity"~"^(bank|bureau_de_change)$"]', '["office"~"^(financial|insurance)$"]'],
   },
   {
+    // Before parks: "amusement park" used to find every park and garden
+    // in Paris, and no amusement park.
+    id: 'amusement',
+    label: 'Amusement park',
+    match: ['amusement park', 'amusement parks', 'theme park', 'theme parks', 'water park', 'water parks', 'funfair', 'funfairs', 'fun fair', 'fairground', 'fairgrounds'],
+    selectors: ['["tourism"="theme_park"]', '["leisure"="water_park"]'],
+  },
+  {
     id: 'park',
     label: 'Park',
     match: ['park', 'parks', 'garden', 'gardens', 'green space', 'playground', 'recreation'],
@@ -239,6 +247,18 @@ function resolveSingleKeyword(keyword: string): ResolvedKeyword {
       (token) => normalised === token || normalised.includes(token) || token.includes(normalised),
     );
     if (hit) matched.push(category);
+  }
+
+  // A kind named exactly is that kind alone: "amusement park" is not also
+  // every park, though it contains the word.
+  const exact = matched.filter((category) => category.match.includes(normalised));
+  if (exact.length > 0) {
+    return {
+      categories: exact,
+      generic: false,
+      selectors: dedupe(exact.flatMap((category) => category.selectors)),
+      label: exact[0]!.label,
+    };
   }
 
   if (matched.length > 0) {

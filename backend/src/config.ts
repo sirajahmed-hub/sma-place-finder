@@ -211,8 +211,13 @@ export const config = {
    * 55-90 s per query or refused it outright, where a healthy one answers a
    * city in under 15 s; Wikidata answered museum queries in 6-19 s and timed
    * out on "all places" after 45 s. OVERPASS_WAIT_MS is the older name.
+   *
+   * 60 s, not 25: on 4 December 2026 Overpass answered Baoding in 53 s with
+   * 253 places, where a 25 s cut-off left 63 candidates from Nominatim and
+   * Wikidata and one place in the export. Waiting gave 14. A city Overpass
+   * answers sooner is not slowed.
    */
-  discoveryWaitMs: num(process.env.DISCOVERY_WAIT_MS ?? process.env.OVERPASS_WAIT_MS, 25_000),
+  discoveryWaitMs: num(process.env.DISCOVERY_WAIT_MS ?? process.env.OVERPASS_WAIT_MS, 60_000),
   /**
    * Ceiling on results per search. Raised well above the old 60 so a city can
    * be exported exhaustively; the cost is time, not correctness — every place
@@ -270,6 +275,23 @@ export const config = {
     braveApiKey: str(process.env.BRAVE_SEARCH_API_KEY, ''),
     /** Radius for coordinate-based photo search. Small keeps it on-subject. */
     geoRadiusKm: Number(process.env.IMAGE_GEO_RADIUS_KM ?? 1),
+    /**
+     * Also take the lead image and the other images of a place's Wikipedia
+     * article. Off by default: Barcelona parks (62 places, 4 December 2026)
+     * got none from them and Tokyo 22 of 395, never a place's only photo, and
+     * their lookups queue on the one-at-a-time Wikipedia lane that photo
+     * details also wait on when Commons is blocked.
+     */
+    wikipediaImages: bool(process.env.WIKIPEDIA_IMAGES, false),
+    /**
+     * Widest photo an export saves, in pixels. Wikimedia photos wider than this
+     * are fetched as Wikimedia's own scaled copy, at its nearest standard
+     * width (1920 or 3840) at or above it; 0 saves them at the size found.
+     * On 4 December 2026 a Tokyo save spent 11 of its 16 minutes downloading
+     * photos at up to 3840 px over a 1.7 MB/s line; 1920 px copies were 24%
+     * of the bytes. 1920 is still above the 1600 px HD minimum.
+     */
+    exportPhotoWidth: num(process.env.EXPORT_PHOTO_WIDTH, 1920),
   },
   imagesPerPlace: num(process.env.IMAGES_PER_PLACE, 10),
   /**
@@ -336,8 +358,12 @@ export const config = {
    * picture is not what the export is for, so this is on by default.
    */
   requireImages: bool(process.env.REQUIRE_IMAGES, true),
-  /** Openverse aggregates ~700M CC-licensed images and needs no API key. */
-  openverseEnabled: bool(process.env.OPENVERSE_ENABLED, true),
+  /**
+   * Openverse aggregates ~700M CC-licensed images and needs no API key. Off
+   * by default: it gave no photos for 62 Barcelona parks and 1 of 395 for
+   * Tokyo (December 2026), and rate-limits the app with 110 s pauses.
+   */
+  openverseEnabled: bool(process.env.OPENVERSE_ENABLED, false),
 
   /**
    * commons.wikimedia.org is filtered on some networks (it shares an IP with
@@ -391,9 +417,11 @@ export const config = {
     /**
      * Also take photographs from the official tourism site, for places the
      * open sources left short. Those photos are the site's own -- all rights
-     * reserved -- and are credited to it and marked so in every export.
+     * reserved -- and are credited to it and marked so in every export. Off
+     * by default: Turespaña and Japan's site gave no photos for 62 Barcelona
+     * parks or 79 Tokyo places (December 2026), at up to 20 s a place.
      */
-    tourismImages: bool(process.env.CRAWL_TOURISM_IMAGES, true),
+    tourismImages: bool(process.env.CRAWL_TOURISM_IMAGES, false),
     /** Pages read on the site per place when looking for its photos, entry page included. */
     tourismImagePages: num(process.env.CRAWL_TOURISM_IMAGE_PAGES, 3),
     /** Wall-clock ceiling for one place's photo crawl. */

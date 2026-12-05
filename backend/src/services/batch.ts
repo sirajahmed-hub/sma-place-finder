@@ -338,6 +338,8 @@ async function runJob(active: ActiveJob, input: BatchJobInput): Promise<void> {
         {
           signal: active.controller.signal,
           progress: row.progress,
+          // Each region is saved as soon as its search ends.
+          prefetchPhotos: true,
           // Province rows overlap the city rows beneath them, and a folder is
           // often run again with another term. Places already exported -- or
           // found by a region still being written -- are dropped inside the

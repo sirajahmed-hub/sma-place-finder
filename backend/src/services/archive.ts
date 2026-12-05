@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
 import archiver from 'archiver';
@@ -10,8 +11,9 @@ import { createNameDeduper, sanitizePathSegment } from '../lib/sanitize.js';
 import { loadSharp } from '../lib/sharp.js';
 import { fetchContentForPlaces } from './content.js';
 import { excerptsForPlace, type ExtraSourceDoc } from './extraSources.js';
-import { isAllowedImageUrl, notifyUnsplashDownload } from './images.js';
+import { exportPhotoUrl, fillPhotoCredits, isAllowedImageUrl, notifyUnsplashDownload, standardThumbWidth } from './images.js';
 import { renderPlacePdf, renderSummaryPdf, type PdfImageAsset } from './pdf.js';
+import { takeDownloaded } from './photoPrefetch.js';
 import { setStage, type SearchProgress } from './progress.js';
 import { generateWriteupFor } from './writeup.js';
 import type { Place, PlaceContent, PlaceWriteup, SearchResult } from '../types.js';
@@ -88,10 +90,20 @@ async function downloadPlaceImages(
         referer: image.source === 'tourism' ? image.sourcePage : undefined,
       })
       : await (async () => {
-        if (!isAllowedImageUrl(image.downloadUrl)) {
-          throw new Error(`image host not allowed: ${safeHost(image.downloadUrl)}`);
+        const fetchFrom = async (url: string) => {
+          if (!isAllowedImageUrl(url)) throw new Error(`image host not allowed: ${safeHost(url)}`);
+          // Downloaded while the search ran, if it got that far (photoPrefetch.ts).
+          return (await takeDownloaded(url)) ?? fetchBuffer(url, { timeoutMs: 45_000, retries: 1 });
+        };
+        // Wikimedia's scaled copy when the photo is wider than the export
+        // keeps (EXPORT_PHOTO_WIDTH); the address found, if that copy fails.
+        const scaled = exportPhotoUrl(image, config.images.exportPhotoWidth);
+        if (scaled === image.downloadUrl) return fetchFrom(image.downloadUrl);
+        try {
+          return await fetchFrom(scaled);
+        } catch {
+          return fetchFrom(image.downloadUrl);
         }
-        return fetchBuffer(image.downloadUrl, { timeoutMs: 45_000, retries: 1 });
       })();
     notifyUnsplashDownload(image.sourcePage);
 
@@ -206,18 +218,61 @@ export interface FolderResult {
 export async function writePlacesFolder(
   root: string,
   input: ArchiveInput,
-  options: { nest?: boolean } = {},
+  options: {
+    nest?: boolean;
+    /**
+     * One search's own key: its saves go into a folder of its own, never into
+     * one another search saved (see searchFolder). Without one, every save of
+     * a city goes into [Country]/[City], as a batch's must.
+     */
+    saveKey?: string;
+  } = {},
 ): Promise<FolderResult> {
+  const country = sanitizePathSegment(input.country, 'Unknown Country');
+  const city = sanitizePathSegment(input.city, 'Unknown City');
   const target = options.nest === false
     ? root
-    : path.join(
-      root,
-      sanitizePathSegment(input.country, 'Unknown Country'),
-      sanitizePathSegment(input.city, 'Unknown City'),
-    );
+    : options.saveKey
+      ? await searchFolder(root, country, city, options.saveKey)
+      : path.join(root, country, city);
 
   const written = await buildInto({ kind: 'folder', root: target }, input);
   return { path: target, ...written };
+}
+
+/** Names the search a city folder belongs to. Hidden: it is the app's, not the reader's. */
+export const SEARCH_MARKER = '.sma-search';
+
+/**
+ * [Country]/[City] the first time a city is saved in a folder; after that,
+ * for another search, [Country]01/[City], [Country]02/[City] and so on. A
+ * second Tokyo search saved to the Desktop used to write over the first one's
+ * files (4 December 2026). A search's own later saves, such as one place
+ * downloaded again, go back into the folder it was given.
+ */
+export async function searchFolder(root: string, country: string, city: string, saveKey: string): Promise<string> {
+  for (let number = 0; number < 1000; number += 1) {
+    const countryFolder = path.join(root, number === 0 ? country : `${country}${String(number).padStart(2, '0')}`);
+    const folder = path.join(countryFolder, city);
+    const marker = path.join(folder, SEARCH_MARKER);
+    const owner = await readFile(marker, 'utf8').catch(() => null);
+    if (owner !== null) {
+      if (owner.trim() === saveKey) return folder;
+      continue;
+    }
+    await mkdir(countryFolder, { recursive: true });
+    try {
+      // Not recursive: of two saves after the same number, one gets it.
+      await mkdir(folder);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      throw error;
+    }
+    await writeFile(marker, saveKey);
+    if (process.platform === 'win32') execFile('attrib', ['+h', marker], () => undefined);
+    return folder;
+  }
+  throw new Error(`${city} has been saved in ${root} a thousand times already; choose another folder.`);
 }
 
 type Destination =
@@ -375,6 +430,14 @@ async function buildInto(
       }
     })();
 
+  // The search takes a place's own photos without their author and licence;
+  // fetched now, in the order the places are saved, alongside the downloads.
+  const credited = new Map<Place, Promise<void>>();
+  if (includeImages) {
+    const lists = places.map((place) => place.images.slice(0, config.limits.maxImagesPerPlace));
+    fillPhotoCredits(lists).forEach((done, index) => credited.set(places[index]!, done));
+  }
+
   const dedupeFolder = createNameDeduper();
 
   let packaged = 0;
@@ -399,6 +462,9 @@ async function buildInto(
       } catch (error) {
         notes.push(`${place.name}: image download failed (${error instanceof Error ? error.message : String(error)})`);
       }
+      // Captions again, now that every photo has its author and licence.
+      await credited.get(place);
+      converted = converted.map((image) => ({ ...image, caption: captionFor(place, image.index) }));
     }
 
     // A place with no photo is dropped, so it gets neither a write-up nor a
@@ -586,7 +652,10 @@ function buildReadme(
     '[Country]/[City]/_search-summary.pdf   Index of every place in this export',
     '[Country]/[City]/[Place]/              One folder per place',
     '    [Place]_details.pdf                Description, contact details, coordinates',
-    '    [Place]_01.jpeg ...                Ultra-HD imagery, converted to JPEG',
+    '    [Place]_01.jpeg ...                Photos, converted to JPEG',
+    ...(config.images.exportPhotoWidth > 0
+      ? [`                                       (Wikimedia photos wider than ${config.images.exportPhotoWidth} px as its ${standardThumbWidth(config.images.exportPhotoWidth)} px copy)`]
+      : []),
     '',
     'Attribution',
     '-----------',

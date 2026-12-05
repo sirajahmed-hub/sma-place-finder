@@ -15,15 +15,6 @@ const STEPS = [
   { n: '3', title: 'Open the folder', body: 'One illustrated PDF plus photos per place.' },
 ];
 
-const SUGGESTED_PLACES: Array<{ keyword: string; city: string; country: string; label: string }> = [
-  { keyword: 'museums', city: 'Kyoto', country: 'Japan', label: 'Museums in Kyoto' },
-  { keyword: 'parks', city: 'Barcelona', country: 'Spain', label: 'Parks in Barcelona' },
-  { keyword: 'tourist places', city: 'Istanbul', country: 'Turkey', label: 'Sights in Istanbul' },
-  { keyword: 'universities', city: 'Oxford', country: 'United Kingdom', label: 'Universities in Oxford' },
-  { keyword: 'temples', city: 'Bangkok', country: 'Thailand', label: 'Temples in Bangkok' },
-  { keyword: 'historical sites', city: 'Rome', country: 'Italy', label: 'Historic Rome' },
-];
-
 export default function HeroSearch({
   values,
   initialValues,
@@ -31,7 +22,6 @@ export default function HeroSearch({
   onSearch,
   onCancel,
   onBatch,
-  onAddSuggestion,
 }: {
   values: SearchFormValues;
   initialValues: SearchFormValues;
@@ -39,7 +29,6 @@ export default function HeroSearch({
   onSearch: (values: SearchFormValues) => void;
   onCancel: () => void;
   onBatch: () => void;
-  onAddSuggestion?: (keyword: string, city: string, country: string) => void;
 }) {
   return (
     <div className="flex min-h-0 flex-1 justify-center overflow-y-auto scroll-region px-4 py-6 sm:py-10">
@@ -65,23 +54,6 @@ export default function HeroSearch({
           />
           </div>
         </div>
-
-        {onAddSuggestion && (
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-1.5">
-            <span className="mr-1 text-[17px] font-semibold text-mist-400">Try:</span>
-            {SUGGESTED_PLACES.map((place) => (
-              <button
-                key={`${place.keyword}-${place.city}`}
-                type="button"
-                onClick={() => onAddSuggestion(place.keyword, place.city, place.country)}
-                className={`inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-[17px] font-medium text-mist-200 shadow-sm transition ${ACCENT.ring}`}
-              >
-                <span aria-hidden className={`h-2 w-2 rounded-full ${ACCENT.dot}`} />
-                {place.label}
-              </button>
-            ))}
-          </div>
-        )}
 
         <ol className="mt-7 grid gap-2 sm:grid-cols-3 sm:gap-3">
           {STEPS.map((step) => (

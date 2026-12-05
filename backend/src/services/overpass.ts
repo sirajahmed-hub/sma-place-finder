@@ -428,7 +428,19 @@ export function informationScore(place: RawPlace): number {
   if (tags.description) score += 3;
   if (tags['addr:street']) score += 2;
   if (place.osmType !== 'node') score += 1; // ways/relations are mapped in detail
+  if (isChainBranch(place)) score -= 20;
   return score;
+}
+
+/**
+ * One branch of a brand, with no Wikidata item of its own. It belongs to the
+ * chain rather than the city, and chains map their branches in detail, so
+ * it outranked the city's own places: two Starbucks were among the 17 cafés
+ * a Paris search showed (4 December 2026). Ranked last, not left out.
+ */
+export function isChainBranch(place: RawPlace): boolean {
+  const tags = place.tags;
+  return Boolean(tags.brand || tags['brand:wikidata']) && !tags.wikidata && !tags.wikipedia;
 }
 
 /**
@@ -448,7 +460,7 @@ const CHAIN_VALUES = new Set([
  * else (a wall, a park, a temple, a museum) is treated as a single landmark
  * that OSM may simply have split into pieces.
  */
-function isChainLike(place: RawPlace): boolean {
+export function isChainLike(place: RawPlace): boolean {
   const tags = place.tags;
   if (tags.brand || tags['brand:wikidata'] || tags.operator) return true;
   for (const key of ['shop', 'amenity', 'tourism', 'healthcare', 'office']) {
@@ -492,6 +504,44 @@ function mergeRecords(existing: RawPlace, candidate: RawPlace): RawPlace {
     merged.categoryLabel = other.categoryLabel;
   }
   return merged;
+}
+
+/**
+ * Records of one map element are one place, whatever each source calls it.
+ * Overpass named a Tartu museum "Eesti Rahva Muuseum" and Nominatim, asked in
+ * English, "Estonian National Museum": kept apart by name, the two shared
+ * one id, so photos shared out by id left both with none, and a Tartu museum
+ * search lost seven museums whenever Overpass answered (4 December 2026).
+ */
+function mergeById(places: RawPlace[]): RawPlace[] {
+  const kept: RawPlace[] = [];
+  const byId = new Map<string, number>();
+  for (const place of places) {
+    const index = byId.get(place.id);
+    if (index === undefined) {
+      byId.set(place.id, kept.length);
+      kept.push(place);
+      continue;
+    }
+    const existing = kept[index]!;
+    const merged = mergeRecords(existing, place);
+    // The name that lost is kept for matching photos, as for name variants.
+    const nameTags = new Set(
+      Object.entries(merged.tags)
+        .filter(([key]) => key === 'name' || key.startsWith('name:'))
+        .map(([, value]) => value.trim().toLowerCase()),
+    );
+    const other = [existing.name, place.name].find((name) => !nameTags.has(name.trim().toLowerCase()) && name !== merged.name);
+    if (other) {
+      const alternatives = new Set([
+        ...(merged.tags.alt_name ?? '').split(';').map((name) => name.trim()).filter(Boolean),
+        other,
+      ]);
+      merged.tags = { ...merged.tags, alt_name: [...alternatives].join(';') };
+    }
+    kept[index] = merged;
+  }
+  return kept;
 }
 
 /** How far apart two records of one Wikidata item may sit and still be merged. */
@@ -645,7 +695,7 @@ function isChainLikeValue(place: RawPlace): boolean {
 export function dedupePlaces(places: RawPlace[]): RawPlace[] {
   const byName = new Map<string, RawPlace[]>();
 
-  for (const place of mergeByWikidata(places.map(nameFromWikipedia))) {
+  for (const place of mergeByWikidata(mergeById(places).map(nameFromWikipedia))) {
     // Normalising to letters/digits also folds "Great Wall (Jinshanling)"-style
     // punctuation variants onto the same key.
     const key = place.name.toLowerCase().replace(/[^a-z0-9㐀-鿿]+/g, '');

@@ -251,6 +251,30 @@ describe('dedupePlaces across names', () => {
     assert.equal(far.length, 2, '330 m apart');
   });
 
+  it('merges one map element that two sources name differently', () => {
+    // Tartu, 4 December 2026: Overpass gave the local name, Nominatim (asked in
+    // English) the English one, under the same id.
+    const element = (name, tags, source) => ({
+      id: 'relation/6109929', osmType: 'relation', osmId: 6109929, name, lat: 58.3946, lon: 26.7491,
+      tags: { name, ...tags }, category: 'museum', categoryLabel: 'Museum', source,
+    });
+    const merged = dedupePlaces([
+      element('Eesti Rahva Muuseum', { tourism: 'museum', website: 'https://www.erm.ee', 'name:en': 'Estonian National Museum' }, 'overpass'),
+      element('Estonian National Museum', {}, 'nominatim'),
+    ]);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].name, 'Eesti Rahva Muuseum', 'the fuller record leads');
+    assert.equal(merged[0].tags['name:en'], 'Estonian National Museum');
+    assert.equal(merged[0].tags.alt_name, undefined, 'the English name is already one of its names');
+
+    const unnamed = dedupePlaces([
+      element('Eesti Rahva Muuseum', { tourism: 'museum', website: 'https://www.erm.ee' }, 'overpass'),
+      element('Estonian National Museum', {}, 'nominatim'),
+    ]);
+    assert.equal(unnamed.length, 1);
+    assert.equal(unnamed[0].tags.alt_name, 'Estonian National Museum', 'kept for matching photos');
+  });
+
   it('keeps chain branches apart', () => {
     const kept = dedupePlaces([
       place('Espresso', 24.80, 67.00, { amenity: 'cafe' }, 'overpass', 'cafe'),

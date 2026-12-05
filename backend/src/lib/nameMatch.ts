@@ -48,9 +48,15 @@ const CJK = /[぀-ヿ㐀-鿿가-힯]/u;
 /**
  * Whether `text` names one of `names`. `city` is left out of a name's words,
  * since every photo in the city may carry it.
+ *
+ * `exact` asks for each word as written, for photos from a free-text search:
+ * there "Land" took "Landscapes" and "Bank" took "Banks", and a Tokyo search
+ * filed Kano Naonobu's "Summer and Winter Landscapes" under Tokyo Summer Land
+ * and Cézanne's "Banks of the Marne" under BANK GALLERY.
  */
-export function describesPlace(text: string, names: string[], city?: string): boolean {
+export function describesPlace(text: string, names: string[], city?: string, { exact = false } = {}): boolean {
   if (!text) return false;
+  const matches = exact ? (a: string, b: string) => a === b : sameWord;
   const have = wordsOf(text);
   const joined = ` ${have.join(' ')} `;
   const raw = text.normalize('NFC');
@@ -72,9 +78,34 @@ export function describesPlace(text: string, names: string[], city?: string): bo
       // Beach and a Clifton mall on "Clifton" alone, and "Karachi Zoo Museum"
       // took the zoo's elephants on "Zoo".
       const required = words.filter((word) => !FILLER_WORDS.has(word) && !REGION_WORDS.has(word) && !cityWords.has(word));
-      return required.every((word) => have.some((candidate) => sameWord(candidate, word)));
+      return required.every((word) => have.some((candidate) => matches(candidate, word)));
     }
-    // Nothing distinctive ("Shenzhen Museum"): the whole name, as a phrase.
-    return joined.includes(` ${words.join(' ')} `);
+    // Nothing distinctive ("Shenzhen Museum"): the whole name, as a phrase,
+    // its one-letter words included: "Gallery X" took every photo near it
+    // that said "gallery".
+    return joined.includes(` ${wordsOf(name).join(' ')} `);
   });
+}
+
+/**
+ * A name with too little in it to search the whole of Commons by: one word
+ * that is not a kind of place, alone or with words that are ("Carmen",
+ * "2549", "Skate Park", "Rose Garden"), only words for a kind of place ("Art
+ * Gallery"), or a Chinese, Japanese or Korean name of four characters or
+ * fewer ("生誕", "birth"). Searched by name, it finds whatever else shares the
+ * word: in a Tokyo search of 4 December 2026, idol birthday concerts for the
+ * statue "生誕", a 1971 bus and a McDonald's pie for the gallery "2549", an
+ * opera singer for the statue "Carmen", and every skate park in Tokyo for a
+ * "Skate Park" in Hachiōji.
+ */
+export function isVagueName(name: string, city?: string): boolean {
+  const trimmed = name.trim();
+  if (CJK.test(trimmed)) {
+    let compact = trimmed.normalize('NFC').replace(/\s+/g, '');
+    if (city && CJK.test(city)) compact = compact.split(city.replace(/\s+/g, '')).join('');
+    return [...compact].length <= 4;
+  }
+  const cityWords = new Set(city ? wordsOf(city) : []);
+  const words = wordsOf(trimmed).filter((word) => word.length >= 2 && !FILLER_WORDS.has(word) && !cityWords.has(word));
+  return words.filter((word) => !GENERIC_WORDS.has(word)).length <= 1;
 }

@@ -6,6 +6,7 @@ import { fetchJson } from '../lib/http.js';
 import { cleanCompletion, noThinkingFields, noThinkingPrompt } from '../lib/llmText.js';
 import { cleanText, isMostlyNonLatin } from '../lib/sanitize.js';
 import type { PlaceContact, RawPlace } from '../types.js';
+import { isChainBranch } from './overpass.js';
 
 /** Tags worth showing the model; everything else is noise or geometry. */
 const RELEVANT_TAG_KEYS = [
@@ -128,9 +129,10 @@ function heuristicScore(place: RawPlace): number {
   if (tags.phone || tags['contact:phone']) score += 7;
   if (tags['addr:street']) score += 6;
   if (tags.opening_hours) score += 3;
-  if (tags.operator || tags.brand) score += 3;
+  if (tags.operator) score += 3;
   if (place.osmType !== 'node') score += 3;
-  return Math.min(100, score);
+  if (isChainBranch(place)) score -= 15;
+  return Math.max(0, Math.min(100, score));
 }
 
 function heuristicSummary(place: RawPlace, context: EnrichContext): string {

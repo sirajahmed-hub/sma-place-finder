@@ -83,16 +83,33 @@ export function cleanText(input: string | undefined | null, maxLength = 2000): s
 }
 
 /**
- * pdfkit's built-in fonts are WinAnsi (Latin-1) only — anything outside that
- * range renders as garbage. When no Unicode TTF is configured we transliterate
- * what we can and drop the rest, rather than emitting mojibake.
+ * Beyond Latin-1, the characters pdfkit's core fonts still draw: their
+ * WinAnsi encoding has these too.
+ */
+const WIN_ANSI_EXTRAS = new Set([...'€ƒŠŒŽšœžŸ™†‡‰']);
+
+/** Letters with no accent to strip, and their nearest drawable letter. */
+const NEAREST_LETTER: Record<string, string> = { 'Ł': 'L', 'ł': 'l', 'Đ': 'D', 'đ': 'd', 'ı': 'i', 'Ħ': 'H', 'ħ': 'h' };
+
+function drawable(ch: string, keepNewlines: boolean): boolean {
+  const code = ch.codePointAt(0) ?? 0;
+  return (code >= 0x20 && code <= 0xff) || WIN_ANSI_EXTRAS.has(ch) || (keepNewlines && code === 0x0a);
+}
+
+/**
+ * pdfkit's built-in fonts are WinAnsi only — anything outside that range
+ * renders as garbage. When no Unicode TTF is configured, what the fonts can
+ * draw is kept as it is, a letter they cannot draw becomes its base letter
+ * where it has one ("ā" -> "a"), and the rest is dropped, rather than
+ * emitting mojibake. Accents used to be stripped from every letter, and
+ * "œ" dropped: a Paris PDF of 4 December 2026 listed "Au Cur Couronne" for
+ * Au Cœur Couronné, and "Cafe" throughout.
  */
 export function toLatin1Safe(input: string, keepNewlines = false): string {
   if (!input) return '';
 
   const normalised = stripControlChars(input, keepNewlines)
-    .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '') // combining diacritics left by NFKD
+    .normalize('NFC')
     .replace(/[‘’‛]/g, "'")
     .replace(/[“”‟]/g, '"')
     .replace(/[–—−]/g, '-')
@@ -101,8 +118,17 @@ export function toLatin1Safe(input: string, keepNewlines = false): string {
 
   let out = '';
   for (const ch of normalised) {
-    const code = ch.codePointAt(0) ?? 0;
-    if ((code >= 0x20 && code <= 0xff) || (keepNewlines && code === 0x0a)) out += ch;
+    if (drawable(ch, keepNewlines)) {
+      out += ch;
+      continue;
+    }
+    if (NEAREST_LETTER[ch]) {
+      out += NEAREST_LETTER[ch];
+      continue;
+    }
+    for (const part of ch.normalize('NFKD').replace(/[̀-ͯ]/g, '')) {
+      if (drawable(part, keepNewlines)) out += part;
+    }
   }
 
   if (!keepNewlines) return out.replace(/\s+/g, ' ').trim();

@@ -76,10 +76,11 @@ export function isOffline(): boolean {
  * - 'timeout': the request took too long
  * - 'api-error': the server responded with an error status
  * - 'network-error': other fetch failure
+ * - 'app-stopped': this app's own server stopped answering (closed or restarted)
  */
 export class NetworkError extends Error {
   constructor(
-    readonly kind: 'no-internet' | 'timeout' | 'api-error' | 'network-error',
+    readonly kind: 'no-internet' | 'timeout' | 'api-error' | 'network-error' | 'app-stopped',
     message: string,
     readonly status?: number,
   ) {
@@ -160,6 +161,10 @@ export interface SearchProgress {
   startedAt: number;
   updatedAt: number;
   error?: string;
+  /** Places found since the poll's `from`; one may come again, updated, under its id. */
+  found?: Place[];
+  /** How many places the server has sent in all, the next poll's `from`. */
+  foundCount?: number;
 }
 
 /**
@@ -173,6 +178,8 @@ export async function searchPlaces(
   query: SearchQuery & { refresh?: boolean },
   signal?: AbortSignal,
   onProgress?: (progress: SearchProgress) => void,
+  /** The places found so far, in the order found, while the search goes on. */
+  onPlaces?: (places: Place[]) => void,
 ): Promise<SearchResult> {
   // Our own id, sent with the request, so polling can begin immediately.
   const progressId =
@@ -180,10 +187,16 @@ export async function searchPlaces(
 
   let poller: ReturnType<typeof setInterval> | undefined;
   let pollFailures = 0;
+  // Each poll asks only for the places found since the last; a place sent
+  // again replaces itself where it first appeared. The server's list only
+  // grows, so of two polls that overlap, each entry is applied once, in order.
+  const found = new Map<string, Place>();
+  let applied = 0;
   if (onProgress) {
     poller = setInterval(() => {
       if (signal?.aborted) return;
-      void fetch(`${API_BASE_URL}/api/search/progress/${progressId}`, {
+      const from = applied;
+      void fetch(`${API_BASE_URL}/api/search/progress/${progressId}?from=${from}`, {
         signal: AbortSignal.timeout(8_000),
       })
         .then((r) => {
@@ -192,7 +205,14 @@ export async function searchPlaces(
         })
         .then((p) => {
           if (p) {
-            onProgress(p as SearchProgress);
+            const progress = p as SearchProgress;
+            const places = (progress.found ?? []).slice(Math.max(0, applied - from));
+            applied = Math.max(applied, from + (progress.found?.length ?? 0));
+            if (places.length > 0 && onPlaces && !signal?.aborted) {
+              for (const place of places) found.set(place.id, place);
+              onPlaces([...found.values()]);
+            }
+            onProgress({ ...progress, found: undefined });
             pollFailures = 0;
           }
         })
@@ -222,12 +242,20 @@ export async function searchPlaces(
       // The server answered, so this is its message, not a network fault.
       throw error;
     }
-    const status = await refreshNetworkStatus();
+    // The app's own server not answering is not the internet being down: the
+    // app was closed or restarted, which ends the search. On 4 December 2026
+    // a restart was reported as "No internet connection".
+    const health = await fetch(`${API_BASE_URL}/api/health`, { signal: AbortSignal.timeout(6_000) })
+      .then((response) => (response.ok ? response.json() as Promise<{ internet?: { online?: boolean } }> : null))
+      .catch(() => null);
+    void refreshNetworkStatus();
+    if (health?.internet?.online === false) {
+      throw new NetworkError('no-internet', 'No internet connection.');
+    }
     throw new NetworkError(
-      status === 'offline' ? 'no-internet' : 'network-error',
-      status === 'offline'
-        ? 'No internet connection.'
-        : (error instanceof Error ? error.message : String(error)),
+      'app-stopped',
+      'The connection to Place Finder was lost during the search: the app was closed or restarted. '
+        + 'If its window is closed, start it again, then search again.',
     );
   } finally {
     if (poller) clearInterval(poller);
@@ -276,6 +304,11 @@ export interface DownloadRequest {
   /** Absolute folder. When set, the server writes the places there instead of
    *  returning it as a browser download. */
   savePath?: string;
+  /**
+   * One per search run: every save of that run goes into its own folder, and
+   * another run of the same city gets the next one (Japan01, Japan02...).
+   */
+  saveKey?: string;
 }
 
 /** Where the archive ended up, so the UI can say something specific. */

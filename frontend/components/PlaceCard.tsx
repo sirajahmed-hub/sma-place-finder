@@ -10,7 +10,8 @@ interface PlaceCardProps {
   city: string;
   downloading: boolean;
   onSelect: (place: Place) => void;
-  onDownload: (place: Place) => void;
+  /** Left out while the search is still going: there is nothing to save yet. */
+  onDownload?: (place: Place) => void;
   onAddSuggestion?: (place: Place) => void;
 }
 
@@ -168,6 +169,7 @@ export default function PlaceCard({
             More like this
           </button>
         )}
+        {onDownload && (
         <button
           type="button"
           disabled={downloading}
@@ -191,6 +193,7 @@ export default function PlaceCard({
             </>
           )}
         </button>
+        )}
 
         <div className="ml-auto flex items-center gap-0.5">
           {place.wikipediaUrl && (

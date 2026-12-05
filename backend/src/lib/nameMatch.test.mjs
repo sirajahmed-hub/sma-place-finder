@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { describesPlace } from './nameMatch.ts';
+import { describesPlace, isVagueName } from './nameMatch.ts';
 
 const city = 'Shenzhen';
 
@@ -60,5 +60,55 @@ describe('describesPlace', () => {
 
   it('has nothing to match without text', () => {
     assert.equal(describesPlace('', ['Shenzhen Museum'], city), false);
+  });
+});
+
+// A Tokyo search of 4 December 2026: photos found by a free-text search.
+describe('describesPlace for a free-text search (exact)', () => {
+  const tokyo = 'tokyo';
+  const exact = { exact: true };
+
+  it('does not let a longer word stand for a word of the name', () => {
+    const wrong = [
+      ['Kano Naonobu - Summer and Winter Landscapes - 2015.481 - Cleveland Museum of Art.tif', 'Tokyo Summer Land'],
+      ['Paul Cézanne - Banks of the Marne - Google Art Project.jpg | National Gallery of Art', 'BANK GALLERY'],
+      ['Sky, Cloud and Sea (18523509145).jpg', 'Sea of clouds'],
+    ];
+    for (const [title, place] of wrong) {
+      assert.equal(describesPlace(title, [place], tokyo, exact), false, `${place} took "${title}"`);
+    }
+    // Found nearby, the looser match still applies.
+    assert.ok(describesPlace('Kano Naonobu - Summer and Winter Landscapes', ['Tokyo Summer Land'], tokyo));
+  });
+
+  it('keeps photos that name the place word for word', () => {
+    assert.ok(describesPlace('Exterior of Adventure Dome, Tokyo Summer Land - Jun 8, 2008.jpg', ['Tokyo Summer Land'], tokyo, exact));
+    assert.ok(describesPlace('Icebreaker Soya @ Maritime Museum @ Tokyo -a.jpg', ['Sōya'], tokyo, exact));
+    assert.ok(describesPlace('Lobelia boninensis in Tokyo Metropolitan Jindai Botanical Garden | 東京都神代植物公園', ['東京都神代植物公園'], tokyo, exact));
+  });
+
+  it('keeps the one-letter words of a name with nothing distinctive in it', () => {
+    // Every photo near Gallery X that said "gallery" was taken for it.
+    assert.equal(describesPlace('Exhibition "Arpeggio" at pixiv WAEN GALLERY.jpg', ['Gallery X'], tokyo), false);
+    assert.ok(describesPlace('Gallery X, Parco Shibuya B1F.jpg', ['Gallery X'], tokyo));
+  });
+});
+
+describe('isVagueName', () => {
+  it('finds the Tokyo names whose search found other things', () => {
+    for (const name of ['Carmen', 'FAITH', '2549', 'Ultraman', 'Parque', 'Art Gallery', 'Gallery X', 'Skate Park', 'Rose Garden', '生誕', '芝生広場', '少彦名命']) {
+      assert.equal(isVagueName(name, 'tokyo'), true, name);
+    }
+  });
+
+  it('passes names that say which place they are', () => {
+    for (const name of ['Tokyo Summer Land', 'Sea of clouds', 'Machida Squirrel Garden', 'Institute for Nature Study', '東京都神代植物公園', 'うんこミュージアム TOKYO']) {
+      assert.equal(isVagueName(name, 'tokyo'), false, name);
+    }
+  });
+
+  it('does not count the city or joining words', () => {
+    assert.equal(isVagueName('Museum of Tokyo', 'Tokyo'), true);
+    assert.equal(isVagueName('東京タワー', '東京'), true);
   });
 });

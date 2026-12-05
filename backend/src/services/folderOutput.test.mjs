@@ -144,3 +144,40 @@ describe('writePlacesFolder', () => {
     assert.ok(fs.existsSync(path.join(second.path, 'Toomemägi', 'Toomemägi_details.pdf')));
   });
 });
+
+describe('a search saved where the same city was saved before', () => {
+  it('gets a numbered folder of its own, and keeps it for its own later saves', async () => {
+    const root = tempRoot();
+    // A save from before searches had keys: its folder is taken.
+    await writePlacesFolder(root, input([place('Toomemägi')]));
+    const old = path.join(root, 'Estonia', 'Tartu', 'Toomemägi', 'Toomemägi_details.pdf');
+    const before = fs.statSync(old).mtimeMs;
+
+    const first = await writePlacesFolder(root, input([place('Toomemägi'), place('Raekoda')]), { saveKey: 'search-one-1' });
+    assert.equal(first.path, path.join(root, 'Estonia01', 'Tartu'));
+    assert.equal(fs.statSync(old).mtimeMs, before, 'the earlier save is not written over');
+
+    const second = await writePlacesFolder(root, input([place('Toomemägi')]), { saveKey: 'search-two-2' });
+    assert.equal(second.path, path.join(root, 'Estonia02', 'Tartu'));
+
+    // The first search again, saving one place: back into its own folder.
+    const again = await writePlacesFolder(root, input([place('Raekoda')]), { saveKey: 'search-one-1' });
+    assert.equal(again.path, first.path);
+  });
+
+  it('goes into the plain country folder when its city is new there', async () => {
+    const root = tempRoot();
+    await writePlacesFolder(root, input([place('Toomemägi')]), { saveKey: 'search-tartu' });
+    const other = await writePlacesFolder(root, { ...input([place('Raekoja plats')]), city: 'Tallinn' }, { saveKey: 'search-tallinn' });
+    assert.equal(other.path, path.join(root, 'Estonia', 'Tallinn'));
+  });
+
+  it('two saves at once get two folders', async () => {
+    const root = tempRoot();
+    const [a, b] = await Promise.all([
+      writePlacesFolder(root, input([place('Toomemägi')]), { saveKey: 'search-a-1' }),
+      writePlacesFolder(root, input([place('Raekoda')]), { saveKey: 'search-b-2' }),
+    ]);
+    assert.notEqual(a.path, b.path);
+  });
+});

@@ -22,11 +22,13 @@ after(() => {
 describe('a blocked Commons host', () => {
   it('is tried once, not on every lookup', async () => {
     resetHttpPolicy();
-    const hits = { commons: 0, wikipedia: 0 };
+    const hits = { commons: 0, wikipedia: 0, gateway: 0 };
     globalThis.fetch = async (url) => {
       const { hostname, searchParams } = new URL(String(url));
       if (hostname === 'api.wikimedia.org') {
-        return Response.json({ pages: [{ key: 'File:Tartu_town_hall.jpg' }] });
+        // A different file each time: a file already described is not asked for again.
+        hits.gateway += 1;
+        return Response.json({ pages: [{ key: `File:Tartu_town_hall_${hits.gateway}.jpg` }] });
       }
       if (hostname === 'commons.wikimedia.org') {
         hits.commons += 1;

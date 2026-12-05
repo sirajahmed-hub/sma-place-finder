@@ -28,6 +28,7 @@ const WIKIDATA_CLASSES: Record<string, string[]> = {
   school: ['Q3914'],
   hospital: ['Q16917'],
   park: ['Q22698'],
+  amusement: ['Q194195', 'Q2416723', 'Q740326'], // amusement park, theme park, water park
   library: ['Q7075'],
   cinema: ['Q41253', 'Q24354'], // movie theater, theater
   hotel: ['Q27686'],
@@ -307,7 +308,10 @@ const NOMINATIM_MAX_RESULTS = 50;
  * mirrors were down, while this found 19 Karachi museums in 1.9 s.
  *
  * By name: the keyword as free text, for places whose tagging does not match
- * the kind but whose name does.
+ * the kind but whose name does. The city is not added to it: the search is
+ * already bounded to the city's box, and "cafeterias Paris" matched "Paris"
+ * in names -- 36 of 40 cafés it returned were named after the city (Le Petit
+ * Paris, Paris Villette Café, ...), against none for "cafeterias" alone.
  */
 export async function discoverViaNominatim(
   keyword: string,
@@ -332,7 +336,7 @@ export async function discoverViaNominatim(
   const safe = escapeOverpassRegex(keyword);
   if (safe) {
     try {
-      places.push(...await nominatimSearch(`${safe} ${area.city}`, area, Math.min(limit, 40)));
+      places.push(...await nominatimSearch(safe, area, Math.min(limit, 40)));
     } catch {
       // Overpass and Wikidata may still have answered.
     }

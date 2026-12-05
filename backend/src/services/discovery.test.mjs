@@ -72,7 +72,9 @@ describe('discoverViaNominatim', () => {
     const area = { displayName: 'Karachi', city: 'Karachi Division', country: 'Pakistan', lat: 24.86, lon: 67.01, bbox: [24.42, 66.28, 25.67, 67.58] };
     const places = await discoverViaNominatim('museums', area, 23, resolveKeyword('museums'));
 
-    assert.deepEqual(asked, ['[tourism=museum]', 'museums Karachi Division']);
+    // The free-text search is bounded to the city, so the city is not in it:
+    // "cafeterias Paris" found cafés named after Paris (4 December 2026).
+    assert.deepEqual(asked, ['[tourism=museum]', 'museums']);
     assert.deepEqual(places.map((place) => place.name), ['Mohatta Palace']);
     assert.equal(places[0].category, 'museum');
     assert.equal(places[0].tags.wikidata, 'Q3456819');

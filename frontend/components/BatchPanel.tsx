@@ -44,7 +44,7 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
   const [preview, setPreview] = useState<BatchPreview | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
-  const [attribute, setAttribute] = useState('all');
+  const [attribute, setAttribute] = useState('');
   const [outputPath, setOutputPath] = useState('');
   const [sources, setSources] = useState('');
   const [overwrite, setOverwrite] = useState(false);
@@ -269,6 +269,7 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
     Boolean(csvText)
     && Boolean(preview && preview.targets.length > 0)
     && outputPath.trim().length >= 3
+    && attribute.trim().length > 0
     && !running
     && !starting;
 
@@ -370,7 +371,6 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
           <FieldLabel>What to find in every city</FieldLabel>
           <input
             className={fieldClass}
-            placeholder="all"
             value={attribute}
             disabled={running}
             onChange={(event) => setAttribute(event.target.value)}
@@ -397,7 +397,7 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
                   const next = current.includes(pick)
                     ? current.filter((part) => part !== pick)
                     : [...current, pick];
-                  setAttribute(next.length > 0 ? next.join(', ') : ALL_PLACES);
+                  setAttribute(next.join(', '));
                 }}
                 className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-1.5 text-[18px] font-medium transition disabled:opacity-50 ${
                   !isAll(attribute) && keywordParts(attribute).includes(pick)
@@ -492,7 +492,7 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
             type="button"
             onClick={() => void handleStart()}
             disabled={!canStart}
-            title={canStart || running ? undefined : 'Add a CSV with cities and choose the folder to save in'}
+            title={canStart || running ? undefined : 'Add a CSV with cities, say what to find and choose the folder to save in'}
             className={`w-full rounded-xl px-5 py-2.5 text-[19px] font-semibold sm:w-auto ${PRIMARY_BUTTON}`}
           >
             {starting ? 'Starting…' : cancelling ? 'Stopping after this place…' : running ? 'Batch running…' : 'Start batch'}

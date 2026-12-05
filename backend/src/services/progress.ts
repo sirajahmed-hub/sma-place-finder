@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
+import type { Place } from '../types.js';
+
 /**
  * Live progress for an in-flight search.
  *
@@ -33,6 +35,12 @@ export interface SearchProgress {
   startedAt: number;
   updatedAt: number;
   error?: string;
+  /**
+   * Places shown while the search goes on, in the order they were found. A
+   * place found again later (renamed, or with more photos) comes again under
+   * the same id. The finished result replaces the lot.
+   */
+  found?: Place[];
 }
 
 const STAGE_LABEL: Record<SearchStage, string> = {
@@ -67,7 +75,7 @@ function reap(): void {
  * until the response ends, so the id would only arrive once the search was
  * already over.
  */
-export function createProgress(id?: string): SearchProgress {
+export function createProgress(id?: string, { showPlaces = false }: { showPlaces?: boolean } = {}): SearchProgress {
   reap();
   const now = Date.now();
   const entry: SearchProgress = {
@@ -76,6 +84,9 @@ export function createProgress(id?: string): SearchProgress {
     message: STAGE_LABEL.starting,
     startedAt: now,
     updatedAt: now,
+    // Only a search someone is watching keeps the places it finds: a batch
+    // sends its rows' progress whole, every poll.
+    ...(showPlaces ? { found: [] } : {}),
   };
   active.set(entry.id, entry);
   return entry;
@@ -105,6 +116,28 @@ export function setStage(
     lastLogged = line;
     console.log(`[place-finder] ${progress.message}`);
   }
+}
+
+/** Adds places to those shown while the search goes on, if anyone is shown them. */
+export function showFound(progress: SearchProgress | undefined, places: Place[]): void {
+  if (!progress?.found || places.length === 0) return;
+  progress.found.push(...places);
+  progress.updatedAt = Date.now();
+}
+
+/** Whether places found along the way are kept for anyone (building them is then worth it). */
+export function showsPlaces(progress: SearchProgress | undefined): boolean {
+  return Boolean(progress?.found);
+}
+
+/**
+ * What a poll sends: the progress with only the places found since the
+ * `from`-th, so a city's hundreds of places are not sent again every second.
+ */
+export function progressSince(progress: SearchProgress, from: number): Omit<SearchProgress, 'found'> & { found: Place[]; foundCount: number } {
+  const { found = [], ...rest } = progress;
+  const start = Number.isInteger(from) && from > 0 ? Math.min(from, found.length) : 0;
+  return { ...rest, found: found.slice(start), foundCount: found.length };
 }
 
 export function failProgress(progress: SearchProgress | undefined, error: string): void {

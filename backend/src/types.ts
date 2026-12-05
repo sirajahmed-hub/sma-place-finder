@@ -94,6 +94,8 @@ export interface PlaceImage {
   sourcePage?: string;
   /** Title, description and categories, used inside the lookup only to check relevance. */
   about?: string;
+  /** Where the photo says it was taken, used inside the lookup only. */
+  takenAt?: { lat: number; lon: number };
 }
 
 export type PlaceSource = 'overpass' | 'wikidata' | 'nominatim' | 'google';

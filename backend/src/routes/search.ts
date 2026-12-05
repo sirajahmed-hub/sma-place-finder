@@ -8,7 +8,7 @@ import { getStore } from '../services/cache.js';
 import { GeocodeError } from '../services/geocode.js';
 import { googleConfigured, GoogleSearchError } from '../services/googleSearch.js';
 import { OverpassError } from '../services/overpass.js';
-import { createProgress, failProgress, getProgress } from '../services/progress.js';
+import { createProgress, failProgress, getProgress, progressSince } from '../services/progress.js';
 import { runSearch, sourceCatalogue } from '../services/search.js';
 import { fetchWithPolicy } from '../lib/http.js';
 
@@ -107,10 +107,11 @@ searchRouter.post('/search', searchLimiter, async (req, res, next) => {
 
   // Registered under the client's own id so it can poll from the moment it
   // sends the request, rather than waiting for a response that is minutes away.
-  const progress = createProgress(progressId);
+  const progress = createProgress(progressId, { showPlaces: true });
 
   try {
-    const result = await runSearch(query, { refresh, progress });
+    // The app saves every search it runs, straight after.
+    const result = await runSearch(query, { refresh, progress, prefetchPhotos: true });
     res.json(result);
   } catch (error) {
     failProgress(progress, error instanceof Error ? error.message : String(error));
@@ -134,14 +135,17 @@ searchRouter.post('/search', searchLimiter, async (req, res, next) => {
   }
 });
 
-/** Polled by the UI while a search request is still open. */
+/**
+ * Polled by the UI while a search request is still open. `?from=N` sends only
+ * the places found after the first N it already has.
+ */
 searchRouter.get('/search/progress/:id', (req, res) => {
   const progress = getProgress(req.params.id);
   if (!progress) {
     res.status(404).json({ error: 'Unknown or expired search.' });
     return;
   }
-  res.json(progress);
+  res.json(progressSince(progress, Number(req.query.from ?? 0)));
 });
 
 /**

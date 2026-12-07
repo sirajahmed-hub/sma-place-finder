@@ -22,6 +22,8 @@ interface NominatimResult {
   name?: string;
   /** 8 a metropolis or province, 16 a city or ward, 30 a building or shop. */
   place_rank?: number;
+  /** How well known it is, 0 to 1, mostly from Wikipedia. Photon gives none. */
+  importance?: number;
   address?: Record<string, string>;
   geojson?: { type?: string; coordinates?: unknown };
 }
@@ -220,8 +222,8 @@ export async function geocodeCity(typedCity: string, typedCountry: string): Prom
       if (usable.length === 0) continue;
 
       // Prefer administrative boundaries (relations) over places known
-      // only as a point.
-      const ranked = usable.sort((a, b) => rank(b) - rank(a));
+      // only as a point, among the places the name is best known for.
+      const ranked = wellKnown(usable).sort((a, b) => rank(b) - rank(a));
       return remember(toGeoArea(ranked[0]!, city, country));
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error));
@@ -403,6 +405,22 @@ function inCountry(result: NominatimResult, country: string): boolean {
     country: result.address?.country,
     state: result.address?.state,
   });
+}
+
+/**
+ * A match under half as well known as the best one. That is another place
+ * with the same name, however neatly it is mapped, and must not win on its
+ * boundary. "Chongqing, China" had picked Chongqing Subdistrict in Changchun
+ * (0.24, a boundary) over the city itself (0.68, a point), 2,000 km away,
+ * and found nothing there (7 December 2026).
+ */
+const LESSER_NAMESAKE = 0.5;
+
+function wellKnown(results: NominatimResult[]): NominatimResult[] {
+  const scores = results.map((result) => result.importance);
+  if (!scores.every((score): score is number => typeof score === 'number' && Number.isFinite(score))) return results;
+  const best = Math.max(...scores);
+  return results.filter((_, index) => scores[index]! >= best * LESSER_NAMESAKE);
 }
 
 function rank(result: NominatimResult): number {

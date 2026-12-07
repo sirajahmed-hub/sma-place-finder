@@ -129,6 +129,36 @@ describe('a city or country typed wrong', () => {
     assert.doesNotMatch(message, /Did you mean/);
   });
 
+  it('takes the city over a little-known namesake with a boundary ("Chongqing, China")', async () => {
+    // As Nominatim answered on 7 December 2026: the city as a point, and a
+    // subdistrict of Changchun, 2,000 km away, as a boundary.
+    fakeServices({
+      city: [
+        {
+          ...found('Chongqing', 'place', 'city', 16, 'cn', 'China', { state: 'Chongqing' }),
+          osm_type: 'node', importance: 0.68, display_name: 'Chongqing, Yuzhong District, Chongqing, 400014, China',
+        },
+        {
+          ...found('Chongqing Subdistrict', 'boundary', 'administrative', 16, 'cn', 'China', { state: 'Jilin' }),
+          importance: 0.24, display_name: 'Chongqing Subdistrict, Chaoyang District, Changchun City, Jilin, China',
+        },
+      ],
+    });
+    const area = await geocodeCity('Chongqing', 'China');
+    assert.match(area.displayName, /Yuzhong District, Chongqing/);
+  });
+
+  it('still prefers the boundary of the same city to its point', async () => {
+    fakeServices({
+      city: [
+        { ...found('Karachi', 'place', 'city', 16, 'pk', 'Pakistan'), osm_type: 'node', importance: 0.70, display_name: 'Karachi point' },
+        { ...found('Karachi', 'boundary', 'administrative', 12, 'pk', 'Pakistan'), importance: 0.62, display_name: 'Karachi boundary' },
+      ],
+    });
+    const area = await geocodeCity('Karachi', 'Pakistan');
+    assert.equal(area.displayName, 'Karachi boundary');
+  });
+
   it('does not let the backup service search another country', async () => {
     fakeServices({
       backup: [{ geometry: { coordinates: [139.7, 35.7] }, properties: { osm_key: 'place', osm_value: 'city', name: 'Tokyo', country: 'Japan', countrycode: 'JP' } }],

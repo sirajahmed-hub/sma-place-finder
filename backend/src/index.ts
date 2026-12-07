@@ -6,6 +6,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import cors from 'cors';
 import { autodetectOllama, buildCommit, buildStamp, config, isPackaged } from './config.js';
 import { confirmConnectivity, connectivityState } from './lib/connectivity.js';
+import { keepConsoleFromFreezing } from './lib/consoleWindow.js';
 import { setPublicBaseUrl } from './services/googleSearch.js';
 import { batchRouter } from './routes/batch.js';
 import { downloadRouter } from './routes/download.js';
@@ -158,6 +159,9 @@ function tryListen(port: number): Promise<Server | null> {
 const PORT_ATTEMPTS = 10;
 
 async function start(): Promise<void> {
+  // Before anything is written: a click in the window must not freeze the app.
+  keepConsoleFromFreezing();
+
   // A local Ollama is the common setup and users should not have to wire it up
   // by hand; without this the app quietly produces one-line PDFs on a machine
   // that has a usable model sitting right there.

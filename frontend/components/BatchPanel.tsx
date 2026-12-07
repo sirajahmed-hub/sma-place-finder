@@ -278,6 +278,30 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
     }
   }, [job]);
 
+  /**
+   * Clears a finished batch and its sheet for the next one. Before 7 December
+   * 2026 the last run stayed filled in, with no way to start afresh short of
+   * reloading. The folder stays: it is usually the same one, and the next
+   * batch skips any place already saved in it.
+   */
+  const handleNewBatch = useCallback(() => {
+    setJob(null);
+    setCsvName(null);
+    setCsvText(null);
+    setPreview(null);
+    setPreviewError(null);
+    setAttribute('');
+    setAdding(false);
+    setCustom('');
+    setSources('');
+    setOverwrite(false);
+    setAllowDuplicates(false);
+    setError(null);
+    setPollFailures(0);
+    // Otherwise picking the same sheet again would not count as a change.
+    if (fileRef.current) fileRef.current.value = '';
+  }, []);
+
   // Reset once the server confirms the job is no longer running.
   useEffect(() => {
     if (job?.status !== 'running') setCancelling(false);
@@ -602,6 +626,16 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-[19px] font-semibold sm:w-auto text-mist-200 transition hover:border-slate-400 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {cancelling ? 'Stopping…' : 'Cancel'}
+            </button>
+          )}
+          {job && !running && !starting && (
+            <button
+              type="button"
+              onClick={handleNewBatch}
+              // Outlined: "Start batch" beside it is the filled one.
+              className="w-full rounded-xl border-2 border-teal-700 bg-white px-5 py-2 text-[19px] font-semibold text-teal-800 transition hover:bg-teal-50 sm:w-auto"
+            >
+              New batch
             </button>
           )}
         </div>

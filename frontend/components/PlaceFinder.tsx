@@ -130,6 +130,22 @@ export default function PlaceFinder() {
     setLivePlaces([]);
   }, []);
 
+  /**
+   * Back to the empty first screen for a search of another kind or place.
+   * Until 7 December 2026 the only ways out of the results were "Change",
+   * which keeps every field, and the logo, which reloads the page. The
+   * folder stays (it is usually the same one); a save still running finishes
+   * on its own and says so.
+   */
+  const handleNewSearch = useCallback(() => {
+    setResult(null);
+    setError(null);
+    setEditing(false);
+    setSelectedId(null);
+    setSaveKey(null);
+    setFormValues((previous) => ({ ...DEFAULT_VALUES, downloadPath: previous.downloadPath }));
+  }, []);
+
   const handleSelect = useCallback((place: Place | null) => {
     setSelectedId(place?.id ?? null);
     if (!place) return;
@@ -336,6 +352,7 @@ export default function PlaceFinder() {
                   values={formValues}
                   disabled={loading}
                   onEdit={() => setEditing(true)}
+                  onNew={handleNewSearch}
                 />
               )}
             </div>
@@ -453,15 +470,20 @@ function newSaveKey(): string {
   return globalThis.crypto?.randomUUID?.() ?? `k${Date.now()}${Math.floor(Math.random() * 1e9)}`;
 }
 
-/** The search that produced the results on screen, in one line, with a way back into the form. */
+/**
+ * The search that produced the results on screen, in one line, with a way
+ * back into the form and a way to start again from nothing.
+ */
 function SearchSummary({
   values,
   disabled,
   onEdit,
+  onNew,
 }: {
   values: SearchFormValues;
   disabled: boolean;
   onEdit: () => void;
+  onNew: () => void;
 }) {
   const what = values.keyword.trim().replace(/,\s*$/, '') || 'all';
   return (
@@ -482,6 +504,14 @@ function SearchSummary({
         className="shrink-0 rounded-xl border border-slate-300 px-3.5 py-2 text-[18px] font-semibold text-mist-200 transition hover:border-aqua-500 hover:text-aqua-300 disabled:cursor-not-allowed disabled:opacity-50"
       >
         Change
+      </button>
+      <button
+        type="button"
+        onClick={onNew}
+        disabled={disabled}
+        className="shrink-0 whitespace-nowrap rounded-xl bg-teal-700 px-3.5 py-2 text-[18px] font-semibold text-white transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        New search
       </button>
     </div>
   );

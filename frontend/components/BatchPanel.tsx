@@ -45,6 +45,19 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
   const [previewError, setPreviewError] = useState<string | null>(null);
 
   const [attribute, setAttribute] = useState('');
+  /** Open state of the "+ Other" field at the end of the chip row, as on the search form. */
+  const [adding, setAdding] = useState(false);
+  const [custom, setCustom] = useState('');
+  const customRef = useRef<HTMLInputElement>(null);
+
+  /** Adds a kind of place the chips do not offer; "all" gives way to it. */
+  const addKind = (value: string) => {
+    const kind = value.trim().replace(/,+$/, '').trim();
+    if (!kind) return;
+    const current = isAll(attribute) ? [] : keywordParts(attribute);
+    if (current.some((part) => part.toLowerCase() === kind.toLowerCase())) return;
+    setAttribute([...current, kind].join(', '));
+  };
   const [outputPath, setOutputPath] = useState('');
   const [sources, setSources] = useState('');
   const [overwrite, setOverwrite] = useState(false);
@@ -384,12 +397,15 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
       <section className="min-w-0 rounded-2xl border border-slate-200 border-t-4 border-t-teal-600 bg-white p-4 shadow-sm">
         <SectionTitle step="2" title="What to find and where to save" tone="bg-teal-100 text-teal-800" />
 
-        <label className="mt-2.5 block">
+        {/* Not a <label>: the "+ Other" field inside would hand its clicks to
+            the box above. */}
+        <div className="mt-2.5 block">
           <FieldLabel>What to find in every city</FieldLabel>
           <input
             className={fieldClass}
             value={attribute}
             disabled={running}
+            aria-label="What to find in every city"
             onChange={(event) => setAttribute(event.target.value)}
           />
           <div className="chip-row mt-2 flex gap-1.5 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0">
@@ -425,8 +441,72 @@ export default function BatchPanel({ engine = 'osm' }: { engine?: 'osm' | 'googl
                 {!isAll(attribute) && keywordParts(attribute).includes(pick) ? `✓ ${pick}` : pick}
               </button>
             ))}
+
+            {/* Anything the row does not offer, as on the search form. It was
+                missing here (7 December 2026): a batch could only search the
+                kinds on the chips unless the box above was edited by hand. */}
+            {adding ? (
+              <span className="inline-flex shrink-0 items-center gap-1">
+                <input
+                  ref={customRef}
+                  value={custom}
+                  disabled={running}
+                  onChange={(event) => setCustom(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      addKind(custom);
+                      setCustom('');
+                      return;
+                    }
+                    if (event.key === 'Escape') {
+                      setAdding(false);
+                      setCustom('');
+                    }
+                  }}
+                  onBlur={() => {
+                    if (!custom.trim()) setAdding(false);
+                  }}
+                  placeholder="e.g. libraries"
+                  aria-label="Add another kind of place"
+                  className="w-36 animate-slide-in rounded-full border border-aqua-500 bg-white px-3 py-1.5 text-[18px] text-mist-50 outline-none transition placeholder:text-mist-500 focus:ring-2 focus:ring-aqua-500/20"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    addKind(custom);
+                    setCustom('');
+                    customRef.current?.focus();
+                  }}
+                  disabled={running || !custom.trim()}
+                  className="rounded-full bg-aqua-500 px-3 py-1.5 text-[18px] font-semibold text-white transition hover:bg-aqua-600 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Add
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setAdding(false); setCustom(''); }}
+                  aria-label="Close"
+                  className="px-1 text-[19px] text-mist-500 transition hover:text-mist-200"
+                >
+                  ✕
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={running}
+                onClick={() => {
+                  setAdding(true);
+                  requestAnimationFrame(() => customRef.current?.focus());
+                }}
+                className="shrink-0 whitespace-nowrap rounded-full border border-dashed border-slate-400 bg-white px-3 py-1.5 text-[18px] font-semibold text-mist-400 transition hover:border-aqua-500 hover:text-aqua-300 disabled:opacity-50"
+              >
+                + Other
+              </button>
+            )}
           </div>
-        </label>
+        </div>
 
         <label className="mt-2.5 block">
           <FieldLabel>Save to folder</FieldLabel>
